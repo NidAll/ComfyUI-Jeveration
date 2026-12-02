@@ -23,8 +23,9 @@ instead of copying them.
   `loader.py` splits one file into core / vision / codec roots, each with its own CoreModelPatcher.
   The others are `pipeline.py`, `nodes.py` and `config.py`.
 - `scripts/quantize_jeveration.py` (inspect, reference, build), `scripts/validate_jeveration.py` (the runtime on a
-  checkpoint vs `reference.safetensors` → report + gates), `tools/build_notebook.py` (embeds both scripts and
-  `jeveration/*.py` except `nodes.py`).
+  checkpoint vs `reference.safetensors` → report + gates), `scripts/sweep_jeveration.py` (quantize parts of the bf16
+  file in memory → per-part code KL; notebook `kaggle_sweep_jeveration.ipynb`), `tools/build_notebook.py` (writes both
+  notebooks, embedding the scripts and `jeveration/*.py` except `nodes.py`).
 
 ## Checkpoint schema (`comfy-jeveration-v1`, one safetensors file)
 

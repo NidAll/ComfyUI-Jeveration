@@ -321,6 +321,33 @@ class QuantizedLayers(unittest.TestCase):
         ref = w[ids]
         self.assertLess(((out - ref).norm() / ref.norm()).item(), 0.03)
 
+    def test_sweep_tags_selection_and_weight_only(self):
+        Q = _script()
+        SW = importlib.util.module_from_spec(importlib.util.spec_from_file_location("sweep_jeveration",
+                                                                                   ROOT / "scripts" / "sweep_jeveration.py"))
+        SW.__spec__.loader.exec_module(SW)
+        t = SW.weight_tags(Q, "lm.model.layers.11.self_attn.q_proj.weight", "w4a8_convrot")
+        self.assertEqual(t, {"lm", "int8", "lm.attn", "lm.L08-15"})
+        t = SW.weight_tags(Q, "lm.model.layers.29.mlp.up_proj.weight", "w4a8_convrot")
+        self.assertEqual(t, {"lm", "w4a8", "lm.mlp", "lm.L24-31"})
+        self.assertIsNone(SW.weight_tags(Q, "lm.model.norm.weight", "int8_convrot"))
+        self.assertEqual(SW.weight_tags(Q, "lm.visual.blocks.0.attn.qkv.weight", "int8_convrot"), {"vision", "int8"})
+        pick = lambda c, tags: SW.selector(c)[0](tags)                       # noqa: E731
+        self.assertTrue(pick("all", {"vision"}) and not pick("none", {"lm"}))
+        self.assertTrue(pick("all-vision", {"lm"}) and not pick("all-vision", {"vision", "int8"}))
+        self.assertTrue(pick("lm.attn:w", {"lm", "lm.attn"}) and SW.selector("lm.attn:w")[1])
+        w = torch.randn(32, 512, generator=torch.Generator().manual_seed(4)) * 0.05
+        base = {"x.weight": w.bfloat16(), "y.bias": torch.zeros(3)}
+        qc = {"x.weight": ({"lm"}, "int8", Q.quant_int8(w, "pure"))}
+        sd, n = SW.compose(Q, base, qc, lambda tags: True, weight_only=True)
+        native = self._linear(Q.quant_int8(w, "pure"), 32, 512).weight.dequantize().float()
+        self.assertEqual(n, 1)
+        self.assertLess((sd["x.weight"].float() - native).abs().max().item(), 2e-3)
+        sd, _ = SW.compose(Q, base, qc, lambda tags: True, weight_only=False)
+        self.assertEqual(set(sd), {"x.weight", "x.weight_scale", "x.comfy_quant", "y.bias"})
+        self.assertEqual(sd["x.weight"].dtype, torch.int8)
+        self.assertEqual(base["x.weight"].dtype, torch.bfloat16)          # the base dict is left alone
+
     def test_variant_policy(self):
         Q = _script()
         k = Q.quant_kind

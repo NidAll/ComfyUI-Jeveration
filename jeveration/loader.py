@@ -110,9 +110,11 @@ def build_ops(state_dict, dtype):
     return comfy.ops.mixed_precision_ops(quant or {}, dtype)
 
 
-def load_jeveration(path, dtype=None, components=("core", "vision", "codec"), device=None, offload_device=None):
+def load_jeveration(path, dtype=None, components=("core", "vision", "codec"), device=None, offload_device=None,
+                    state_dict=None):
     """load a comfy-jeveration-v1 file -> JeverationModel. components: the roots to materialise (a missing root is
-    None and its tasks are unavailable)."""
+    None and its tasks are unavailable). state_dict: tensors to use instead of the file's (metadata still comes from
+    `path`; the dict is consumed), e.g. a partly quantized copy for a sensitivity sweep."""
     with safe_open(path, framework="pt", device="cpu") as f:
         md = f.metadata() or {}
     if md.get("format") != C.FORMAT:
@@ -129,7 +131,7 @@ def load_jeveration(path, dtype=None, components=("core", "vision", "codec"), de
     if dtype is None:
         dtype = torch.bfloat16 if mm.should_use_bf16(load_device) else torch.float16
 
-    sd = comfy.utils.load_torch_file(path, safe_load=True)
+    sd = state_dict if state_dict is not None else comfy.utils.load_torch_file(path, safe_load=True)
     tok = Tokenizer.from_str(sd.pop("tokenizer.qwen_json").numpy().tobytes().decode("utf-8"))
     ops = build_ops(sd, dtype)
 

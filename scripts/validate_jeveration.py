@@ -57,6 +57,96 @@ def miou(pred, gold, n_cls):
     return 100.0 * sum(ious) / max(len(ious), 1)
 
 
+def evaluate(model, gold, meta, max_t2i=1 << 30, max_i2i=1 << 30, max_dense=1 << 30, png=None, decode=True):
+    """run the pack runtime on the reference cases -> {"t2i": [...], "i2i": [...], "dense": [...]} per-case rows.
+    decode=False skips the decoders (code KL and dense only)."""
+    import torch
+    from jeveration import pipeline as P
+    rows = {"t2i": [], "i2i": [], "dense": []}
+    if png:
+        png = Path(png)
+        png.mkdir(parents=True, exist_ok=True)
+
+
+    def save(img_f, gold_u8, name):
+        if png is None:
+            return
+        from PIL import Image
+        ours = (img_f[0].clamp(0, 1) * 255).round().to(torch.uint8).numpy()
+        Image.fromarray(__import__("numpy").concatenate([gold_u8[0].numpy(), ours], 1)).save(png / f"{name}.png")
+
+    def to_u8(img_f):
+        return (img_f.clamp(0, 1) * 255).round().to(torch.uint8)
+
+    with torch.inference_mode():
+        p = model.prompt_ids
+        for i, case in enumerate(meta["t2i"][:max_t2i]):
+            k = f"t2i.{i}."
+            ids = p["t2i_head"] + P.qwen_ids(model, case["prompt"]) + p["t2i_tail"]
+            gids = gold[k + "ids"][0].tolist()
+            _, logits, _, _ = P.text_to_image_codes(model, case["prompt"], 1, None, state=gold[k + "state"], t=gold[k + "t"])
+            kl, top1 = code_stats(gold[k + "logits"], logits.cpu())
+            r = {"kl": kl, "top1": top1, "ids_match": ids == gids}
+            if decode:
+                img = P.decode(model, gold[k + "codes"], [case["prompt"]])
+                r["psnr"] = psnr(to_u8(img), gold[k + "image"])
+            rows["t2i"].append(r)
+            if decode:
+                save(img, gold[k + "image"], f"t2i_{i:02d}")
+            log(f"t2i {i}: KL {kl:.4f}  top-1 {top1:.3f}" + (f"  decoder PSNR {r['psnr']:.1f} dB" if decode else "")
+                + ("" if r["ids_match"] else "  IDS DIFFER"))
+        for i, case in enumerate(meta["i2i"][:max_i2i]):
+            k = f"i2i.{i}."
+            task = case["task"]
+            ins, dec = P.i2i_texts(model.settings, task, case["caption"], 0)
+            src = gold[k + "source"]
+            _, logits, _, _ = P.image_to_image_codes(model, src[0], case["instruction"], 1, None,
+                                                     state=gold[k + "state"], t=gold[k + "t"])
+            kl, top1 = code_stats(gold[k + "logits"], logits.cpu())
+            r = {"task": task, "kl": kl, "top1": top1, "texts_match": (ins, dec) == (case["instruction"], case["decoder_text"])}
+            if decode:
+                img = P.decode(model, gold[k + "codes"], [case["decoder_text"]], src, [model.settings["decoder_task_id"][task]])
+                r["psnr"] = psnr(to_u8(img), gold[k + "image"])
+            rows["i2i"].append(r)
+            if decode:
+                save(img, gold[k + "image"], f"i2i_{i:02d}_{task}")
+            log(f"i2i {i} ({task}): KL {kl:.4f}  top-1 {top1:.3f}" + (f"  decoder PSNR {r['psnr']:.1f} dB" if decode else "")
+                + ("" if r["texts_match"] else "  TEXTS DIFFER"))
+        n_cls = model.settings["dense_channels"]["seg"]
+        for i, case in enumerate(meta["dense"][:max_dense]):
+            k = f"dense.{i}."
+            raw = P.dense_predict(model, gold[k + "image"][0], list(model.settings["dense_channels"]))
+            seg = P.to_predictions("seg", raw["seg"])
+            gseg = gold[k + "seg.pred"].long()
+            dep, gdep = P.to_predictions("depth", raw["depth"]), gold[k + "depth.pred"]
+            nor, gnor = P.to_predictions("normal", raw["normal"]), gold[k + "normal.pred"]
+            ang = torch.rad2deg(torch.acos((nor * gnor).sum(-1).clamp(-1, 1))).mean().item()
+            r = {"seg_miou_vs_fp32": miou(seg, gseg, n_cls), "seg_pixel_agreement": (seg == gseg).float().mean().item(),
+                 "depth_mae_m": (dep - gdep).abs().mean().item(),
+                 "depth_absrel": ((dep - gdep).abs() / gdep.clamp(min=1e-3)).mean().item(), "normal_deg": ang}
+            rows["dense"].append(r)
+            log(f"dense {i}: seg mIoU vs fp32 {r['seg_miou_vs_fp32']:.2f}  depth MAE {r['depth_mae_m']:.4f} m  "
+                f"normals {ang:.2f} deg")
+
+    return rows
+
+
+def summarize(rows):
+    """per-case rows -> the summary numbers"""
+    def mean(rows, key):
+        vals = [r[key] for r in rows if key in r and math.isfinite(r[key])]
+        return sum(vals) / len(vals) if vals else None
+
+
+    return {"t2i_kl": mean(rows["t2i"], "kl"), "t2i_top1": mean(rows["t2i"], "top1"),
+            "i2i_kl": mean(rows["i2i"], "kl"), "i2i_top1": mean(rows["i2i"], "top1"),
+            "decoder_psnr": mean(rows["t2i"] + rows["i2i"], "psnr"),
+            "decoder_psnr_min": min([r["psnr"] for r in rows["t2i"] + rows["i2i"] if "psnr" in r], default=None),
+            "seg_miou_gap": None if not rows["dense"] else 100 - mean(rows["dense"], "seg_miou_vs_fp32"),
+            "depth_mae_m": mean(rows["dense"], "depth_mae_m"), "normal_deg": mean(rows["dense"], "normal_deg"),
+            "ids_match": all(r["ids_match"] for r in rows["t2i"]), "texts_match": all(r["texts_match"] for r in rows["i2i"])}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--comfy-root", required=True, help="a ComfyUI checkout (its `comfy` package is imported)")
@@ -96,76 +186,10 @@ def main(argv=None):
               "w4a8_matmul": ("int8 activations (native)" if cap and cap >= (8, 0) else "dequantized weights (fallback)")
               if variant == "w4a8_convrot" else None,
               "torch": torch.__version__, "t2i": [], "i2i": [], "dense": []}
-    png = Path(args.png_dir) if args.png_dir else None
-    if png:
-        png.mkdir(parents=True, exist_ok=True)
-
-    def save(img_f, gold_u8, name):
-        if png is None:
-            return
-        from PIL import Image
-        ours = (img_f[0].clamp(0, 1) * 255).round().to(torch.uint8).numpy()
-        Image.fromarray(__import__("numpy").concatenate([gold_u8[0].numpy(), ours], 1)).save(png / f"{name}.png")
-
-    def to_u8(img_f):
-        return (img_f.clamp(0, 1) * 255).round().to(torch.uint8)
-
-    with torch.inference_mode():
-        p = model.prompt_ids
-        for i, case in enumerate(meta["t2i"][:args.max_t2i]):
-            k = f"t2i.{i}."
-            ids = p["t2i_head"] + P.qwen_ids(model, case["prompt"]) + p["t2i_tail"]
-            gids = gold[k + "ids"][0].tolist()
-            _, logits, _, _ = P.text_to_image_codes(model, case["prompt"], 1, None, state=gold[k + "state"], t=gold[k + "t"])
-            kl, top1 = code_stats(gold[k + "logits"], logits.cpu())
-            img = P.decode(model, gold[k + "codes"], [case["prompt"]])
-            r = {"kl": kl, "top1": top1, "ids_match": ids == gids, "psnr": psnr(to_u8(img), gold[k + "image"])}
-            report["t2i"].append(r)
-            save(img, gold[k + "image"], f"t2i_{i:02d}")
-            log(f"t2i {i}: KL {kl:.4f}  top-1 {top1:.3f}  decoder PSNR {r['psnr']:.1f} dB" + ("" if r["ids_match"] else "  IDS DIFFER"))
-        for i, case in enumerate(meta["i2i"][:args.max_i2i]):
-            k = f"i2i.{i}."
-            task = case["task"]
-            ins, dec = P.i2i_texts(model.settings, task, case["caption"], 0)
-            src = gold[k + "source"]
-            _, logits, _, _ = P.image_to_image_codes(model, src[0], case["instruction"], 1, None,
-                                                     state=gold[k + "state"], t=gold[k + "t"])
-            kl, top1 = code_stats(gold[k + "logits"], logits.cpu())
-            img = P.decode(model, gold[k + "codes"], [case["decoder_text"]], src, [model.settings["decoder_task_id"][task]])
-            r = {"task": task, "kl": kl, "top1": top1, "texts_match": (ins, dec) == (case["instruction"], case["decoder_text"]),
-                 "psnr": psnr(to_u8(img), gold[k + "image"])}
-            report["i2i"].append(r)
-            save(img, gold[k + "image"], f"i2i_{i:02d}_{task}")
-            log(f"i2i {i} ({task}): KL {kl:.4f}  top-1 {top1:.3f}  decoder PSNR {r['psnr']:.1f} dB"
-                + ("" if r["texts_match"] else "  TEXTS DIFFER"))
-        n_cls = model.settings["dense_channels"]["seg"]
-        for i, case in enumerate(meta["dense"][:args.max_dense]):
-            k = f"dense.{i}."
-            raw = P.dense_predict(model, gold[k + "image"][0], list(model.settings["dense_channels"]))
-            seg = P.to_predictions("seg", raw["seg"])
-            gseg = gold[k + "seg.pred"].long()
-            dep, gdep = P.to_predictions("depth", raw["depth"]), gold[k + "depth.pred"]
-            nor, gnor = P.to_predictions("normal", raw["normal"]), gold[k + "normal.pred"]
-            ang = torch.rad2deg(torch.acos((nor * gnor).sum(-1).clamp(-1, 1))).mean().item()
-            r = {"seg_miou_vs_fp32": miou(seg, gseg, n_cls), "seg_pixel_agreement": (seg == gseg).float().mean().item(),
-                 "depth_mae_m": (dep - gdep).abs().mean().item(),
-                 "depth_absrel": ((dep - gdep).abs() / gdep.clamp(min=1e-3)).mean().item(), "normal_deg": ang}
-            report["dense"].append(r)
-            log(f"dense {i}: seg mIoU vs fp32 {r['seg_miou_vs_fp32']:.2f}  depth MAE {r['depth_mae_m']:.4f} m  "
-                f"normals {ang:.2f} deg")
-
-    def mean(rows, key):
-        vals = [r[key] for r in rows if key in r and math.isfinite(r[key])]
-        return sum(vals) / len(vals) if vals else None
+    report.update(evaluate(model, gold, meta, args.max_t2i, args.max_i2i, args.max_dense, args.png_dir))
 
     kl_g, psnr_g, seg_g, dep_g, nor_g = GATES.get(variant, GATES["w4a8_convrot"])
-    s = {"t2i_kl": mean(report["t2i"], "kl"), "t2i_top1": mean(report["t2i"], "top1"),
-         "i2i_kl": mean(report["i2i"], "kl"), "i2i_top1": mean(report["i2i"], "top1"),
-         "decoder_psnr": mean(report["t2i"] + report["i2i"], "psnr"),
-         "decoder_psnr_min": min([r["psnr"] for r in report["t2i"] + report["i2i"]], default=None),
-         "seg_miou_gap": None if not report["dense"] else 100 - mean(report["dense"], "seg_miou_vs_fp32"),
-         "depth_mae_m": mean(report["dense"], "depth_mae_m"), "normal_deg": mean(report["dense"], "normal_deg"),
-         "ids_match": all(r["ids_match"] for r in report["t2i"]), "texts_match": all(r["texts_match"] for r in report["i2i"])}
+    s = summarize(report)
     gates = {"t2i_kl": (s["t2i_kl"], "<=", kl_g, True), "i2i_kl": (s["i2i_kl"], "<=", kl_g, True),
              "decoder_psnr": (s["decoder_psnr"], ">=", psnr_g, True),
              "seg_miou_gap": (s["seg_miou_gap"], "<=", seg_g, False), "depth_mae_m": (s["depth_mae_m"], "<=", dep_g, False),

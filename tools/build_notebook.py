@@ -9,13 +9,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / "notebooks" / "kaggle_quantize_jeveration.ipynb"
+SWEEP_NOTEBOOK = ROOT / "notebooks" / "kaggle_sweep_jeveration.ipynb"
 EMBED_MARK = "PACK_FILES = "
 COMFY_COMMIT = "89f6f3d5e3c60deb13d82573bd1aeb85908f12e7"
 
 
 def pack_files():
     """-> {relative path: source} of every file the notebook writes"""
-    files = ["scripts/quantize_jeveration.py", "scripts/validate_jeveration.py"]
+    files = ["scripts/quantize_jeveration.py", "scripts/validate_jeveration.py", "scripts/sweep_jeveration.py"]
     files += sorted(str(p.relative_to(ROOT)) for p in (ROOT / "jeveration").glob("*.py") if p.name != "nodes.py")
     return {f: (ROOT / f).read_text(encoding="utf-8") for f in files}
 
@@ -320,6 +321,73 @@ print("repo:", f"https://huggingface.co/{HF_REPO_ID}")
 '''
 
 
+SWEEP_INTRO = '''# Jeveration quantization sensitivity sweep (Kaggle, T4)
+
+Finds which part of Jeveration int8 (or W4A8) quantization hurts, using the published bf16 file and fp32 reference of
+the **public** `NidAll/Jeveration-ComfyUI` (no source downloads, no build, no upload, no token needed).
+
+The bf16 file is loaded once and every eligible weight is quantized once in memory. Each configuration then quantizes
+only part of the model and runs, through the pack's ComfyUI runtime, all 12 image-to-image cases, 8 text-to-image
+prompts and 2 dense scenes with the reference's random states. `:w` rows dequantize the weights again (weight-only), so
+comparing `x` with `x:w` separates weight error from activation error.
+
+**Before you run:** Accelerator **GPU T4** (one is enough), Internet **on**. About 25 min per variant.
+Results: the table at the end, and `/kaggle/working/sweep_<variant>.json` (download it or paste the table).
+'''
+
+SWEEP_CONFIG = '''# === Cell 1: configuration and preflight ===
+import json, os, re, shutil, subprocess, sys
+from pathlib import Path
+import torch
+
+HF_REPO_ID = "NidAll/Jeveration-ComfyUI"
+SWEEP_VARIANTS = ["int8_convrot"]          # add "w4a8_convrot" for the W4A8 layout (on T4 its weights run dequantized)
+CONFIGS = None                             # None = the script's default list; or e.g. "none,all,lm.attn,lm.attn:w"
+COMFY_COMMIT = "{commit}"
+
+WORK = Path("/tmp/jev")
+IN, OUT, PACK, COMFY = WORK / "in", Path("/kaggle/working"), WORK / "pack", WORK / "ComfyUI"
+for d in (IN, PACK):
+    d.mkdir(parents=True, exist_ok=True)
+n_gpu = torch.cuda.device_count()
+print("torch", torch.__version__, "| GPUs:", [torch.cuda.get_device_name(i) for i in range(n_gpu)])
+assert n_gpu >= 1 and torch.cuda.get_device_capability(0) >= (7, 5), "Select a T4 (int8 needs sm75+)."
+ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+free = shutil.disk_usage(WORK).free / 1e9
+print(f"free disk under {WORK}: {free:.0f} GB | RAM: {ram:.0f} GB")
+assert free > 14 and ram > 24, "Needs ~12 GB of disk and ~20 GB of RAM (bf16 weights + their quantized copy)."
+'''.replace("{commit}", COMFY_COMMIT)
+
+SWEEP_FETCH = '''# === Cell 4: the published bf16 file and reference ===
+from huggingface_hub import hf_hub_download, snapshot_download
+token = os.environ.get("HF_TOKEN")
+snapshot_download(HF_REPO_ID, allow_patterns=["reference/*"], local_dir=IN / "published", token=token)
+REF = IN / "published" / "reference"
+BF16 = Path(hf_hub_download(HF_REPO_ID, "jeveration_bf16.safetensors", local_dir=IN / "published", token=token))
+subprocess.check_call(["du", "-sh", str(BF16), str(REF)])
+'''
+
+SWEEP_RUN = '''# === Cell 5: the sweep ===
+SWEEP = PACK / "scripts" / "sweep_jeveration.py"
+for variant in SWEEP_VARIANTS:
+    cmd = [sys.executable, str(SWEEP), "--comfy-root", str(COMFY), "--checkpoint", str(BF16), "--reference-dir", str(REF),
+           "--variant", variant, "--out", str(OUT / f"sweep_{variant}.json")] + (["--configs", CONFIGS] if CONFIGS else [])
+    print("$", " ".join(cmd))
+    subprocess.check_call(cmd, cwd=str(COMFY))
+'''
+
+SWEEP_SUMMARY = '''# === Cell 6: summary, worst first (paste this) ===
+for variant in SWEEP_VARIANTS:
+    data = json.loads((OUT / f"sweep_{variant}.json").read_text())
+    print(f"\\n{variant} on {data['device']} ({data['compute_dtype']})")
+    print(f"{'config':16} {'weights':>7} {'T2I KL':>8} {'I2I KL':>8} {'style':>8} {'control':>8} {'seg gap':>8} {'depth m':>8} {'normal':>7}")
+    f = lambda v, d=4: "-" if v is None else f"{v:.{d}f}"
+    for r in sorted(data["results"], key=lambda r: -(r["i2i_kl"] or 0)):
+        print(f"{r['config']:16} {r['n_weights']:7d} {f(r['t2i_kl']):>8} {f(r['i2i_kl']):>8} {f(r['i2i_style_kl']):>8} "
+              f"{f(r['i2i_control_kl']):>8} {f(r['seg_miou_gap'], 2):>8} {f(r['depth_mae_m']):>8} {f(r['normal_deg'], 2):>7}")
+'''
+
+
 def code_cell(src):
     return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [],
             "source": src.splitlines(keepends=True)}
@@ -330,13 +398,21 @@ def main():
     cells = [{"cell_type": "markdown", "metadata": {}, "source": INTRO.splitlines(keepends=True)},
              code_cell(CONFIG), code_cell(INSTALL.replace("{embed}", embed)), code_cell(SMOKE), code_cell(FETCH),
              code_cell(BASELINE), code_cell(BUILD), code_cell(SUMMARY)]
+    write(NOTEBOOK, cells)
+    install = INSTALL.replace("{embed}", embed)
+    write(SWEEP_NOTEBOOK, [{"cell_type": "markdown", "metadata": {}, "source": SWEEP_INTRO.splitlines(keepends=True)},
+                           code_cell(SWEEP_CONFIG), code_cell(install), code_cell(SMOKE), code_cell(SWEEP_FETCH),
+                           code_cell(SWEEP_RUN), code_cell(SWEEP_SUMMARY)])
+
+
+def write(path, cells):
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                                        "language_info": {"name": "python"},
                                        "kaggle": {"accelerator": "nvidiaTeslaT4", "isInternetEnabled": True}},
           "nbformat": 4, "nbformat_minor": 5}
-    NOTEBOOK.parent.mkdir(parents=True, exist_ok=True)
-    NOTEBOOK.write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    print("wrote", NOTEBOOK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print("wrote", path)
 
 
 def embedded_files(nb_path=NOTEBOOK):

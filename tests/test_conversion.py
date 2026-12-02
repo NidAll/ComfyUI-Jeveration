@@ -263,10 +263,12 @@ class ConversionTests(unittest.TestCase):
             self.assertIn("mtp.fc", rep["qwen_key_prefixes"])
 
     def test_notebook_embeds_the_pack_byte_identically(self):
-        files = NB.embedded_files()
-        self.assertEqual(set(files), set(NB.pack_files()), "run tools/build_notebook.py: the embedded file list is stale")
-        for rel, src in files.items():
-            self.assertEqual(src, (ROOT / rel).read_text(encoding="utf-8"), f"run tools/build_notebook.py after changing {rel}")
+        for nb in (NB.NOTEBOOK, NB.SWEEP_NOTEBOOK):
+            files = NB.embedded_files(nb)
+            self.assertEqual(set(files), set(NB.pack_files()), f"run tools/build_notebook.py: {nb.name} is stale")
+            for rel, src in files.items():
+                self.assertEqual(src, (ROOT / rel).read_text(encoding="utf-8"),
+                                 f"run tools/build_notebook.py after changing {rel} ({nb.name})")
 
 if __name__ == "__main__":
     unittest.main()

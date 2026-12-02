@@ -169,6 +169,16 @@ CONVROT = 256
 W4_GROUP = 16
 
 
+def quant_conf(kind, weight_only=False):
+    """the comfy_quant JSON of a layer. weight_only: ComfyUI dequantizes the weight and multiplies in the compute dtype
+    (`full_precision_matrix_mult`), so activations are never quantized; the weights stay int8/int4 in file and VRAM."""
+    conf = ({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": CONVROT} if kind == "int8" else
+            {"format": "asym_w4a8_int8", "group_size": W4_GROUP, "convrot": True, "convrot_groupsize": CONVROT})
+    if weight_only:
+        conf["full_precision_matrix_mult"] = True
+    return conf
+
+
 def json_u8(payload):
     raw = json.dumps(payload).encode("utf-8")
     return torch.tensor(list(raw), dtype=torch.uint8)
@@ -220,7 +230,7 @@ def quant_int8(w, codec="auto"):
             ss.append(sc)
         q, scale = torch.cat(qs), torch.cat(ss)
     return {"weight": q.to(torch.int8), "weight_scale": scale.float().reshape(w.shape[0], 1),
-            "comfy_quant": json_u8({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": CONVROT})}
+            "comfy_quant": json_u8(quant_conf("int8"))}
 
 
 def quant_w4a8(w, codec="auto"):
@@ -263,8 +273,7 @@ def quant_w4a8(w, codec="auto"):
         q, s_rel, s_ch, cb = torch.cat(qs), torch.cat(rs), torch.cat(cs), lut
     return {"weight": q.to(torch.int8).reshape(n, k // 2), "weight_s_rel": s_rel.to(torch.float8_e4m3fn).reshape(n, k // W4_GROUP),
             "weight_s_channel": s_ch.float().reshape(n), "weight_codebook": cb.float().reshape(16),
-            "comfy_quant": json_u8({"format": "asym_w4a8_int8", "group_size": W4_GROUP, "convrot": True,
-                                    "convrot_groupsize": CONVROT})}
+            "comfy_quant": json_u8(quant_conf("w4a8"))}
 
 
 QUANT_FIELDS = {
@@ -328,14 +337,15 @@ class _QuantGroup:
     """quantizes one weight on first request and hands out its fields; recomputes when asked again (verify). The
     relative error of the first quantization goes to `errors[name]`."""
 
-    def __init__(self, src, kind, device, codec, name=None, errors=None):
+    def __init__(self, src, kind, device, codec, name=None, errors=None, weight_only=False):
         self.src, self.kind, self.device, self.codec, self.out = src, kind, device, codec, None
-        self.name, self.errors = name, errors
+        self.name, self.errors, self.weight_only = name, errors, weight_only
 
     def get(self, field):
         if self.out is None:
             w = self.src().to(self.device, torch.float32)
             self.out = (quant_int8 if self.kind == "int8" else quant_w4a8)(w, self.codec)
+            self.out["comfy_quant"] = json_u8(quant_conf(self.kind, self.weight_only))
             if self.errors is not None and self.name not in self.errors:
                 ref = rotate(w)
                 self.errors[self.name] = ((dequant_rotated(self.out, self.kind) - ref).norm() / ref.norm().clamp(min=1e-12)).item()
@@ -346,9 +356,11 @@ class _QuantGroup:
         return t.cpu()
 
 
-def quantize_entries(entries, variant, device, keep=(), codec="auto", int8_layers=W4A8_INT8_LAYERS, errors=None):
+def quantize_entries(entries, variant, device, keep=(), codec="auto", int8_layers=W4A8_INT8_LAYERS, errors=None,
+                     weight_only=()):
     """replace every weight the variant quantizes by its comfy_quant fields -> (entries, {group/kind: count}); `errors`
-    (a dict) collects each weight's relative quantization error as the file is written"""
+    (a dict) collects each weight's relative quantization error as the file is written; layers of the `weight_only`
+    groups multiply in the compute dtype (no activation quantization)"""
     out, counts = [], {}
     for e in entries:
         qk = quant_kind(e.name, variant, keep, int8_layers)
@@ -358,13 +370,14 @@ def quantize_entries(entries, variant, device, keep=(), codec="auto", int8_layer
         group, kind = qk
         assert len(e.shape) == 2 and e.shape[1] % CONVROT == 0, f"{e.name}: {e.shape} cannot take ConvRot {CONVROT}"
         counts[f"{group}/{kind}"] = counts.get(f"{group}/{kind}", 0) + 1
-        g = _QuantGroup(e.src, kind, device, codec, e.name, errors)
+        wo = group in weight_only
+        if wo:
+            counts[f"{group}/{kind}/weight_only"] = counts.get(f"{group}/{kind}/weight_only", 0) + 1
+        g = _QuantGroup(e.src, kind, device, codec, e.name, errors, wo)
         base = e.name[:-len("weight")]
         for field, (dt, shape) in QUANT_FIELDS[kind](*e.shape).items():
             if shape is None:                                     # comfy_quant: the JSON's length is known up front
-                payload = ({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": CONVROT} if kind == "int8"
-                           else {"format": "asym_w4a8_int8", "group_size": W4_GROUP, "convrot": True,
-                                 "convrot_groupsize": CONVROT})
+                payload = quant_conf(kind, wo)
                 shape = (len(json.dumps(payload).encode("utf-8")),)
             out.append(Entry(base + field, dt, shape, lambda g=g, f=field: g.get(f)))
     return out, counts
@@ -683,13 +696,16 @@ def plan_checkpoint(args, variant="bf16"):
 
     # ---- quantized variants: every eligible weight becomes native comfy_quant fields ------------------------------------------
     keep = tuple(g for g in getattr(args, "keep_bf16", "").split(",") if g)
-    if set(keep) - set(QUANT_GROUPS):
-        raise SystemExit(f"--keep-bf16: unknown group(s) {sorted(set(keep) - set(QUANT_GROUPS))}; choose from {QUANT_GROUPS}")
+    weight_only = tuple(g for g in getattr(args, "weight_only", "").split(",") if g)
+    for opt, groups in (("--keep-bf16", keep), ("--weight-only", weight_only)):
+        if set(groups) - set(QUANT_GROUPS):
+            raise SystemExit(f"{opt}: unknown group(s) {sorted(set(groups) - set(QUANT_GROUPS))}; choose from {QUANT_GROUPS}")
     int8_layers = tuple(int(i) for i in getattr(args, "w4a8_int8_layers", ",".join(map(str, W4A8_INT8_LAYERS))).split(",") if i)
     stats["quant_error"] = {}
     entries, stats["quantized"] = quantize_entries(entries, variant, dev, keep, getattr(args, "codec", "auto"), int8_layers,
-                                                   stats["quant_error"])
-    quant_layout = {"keep_bf16": list(keep), "w4a8_int8_layers": list(int8_layers), "counts": stats["quantized"],
+                                                   stats["quant_error"], weight_only)
+    quant_layout = {"keep_bf16": list(keep), "weight_only": list(weight_only), "w4a8_int8_layers": list(int8_layers),
+                    "counts": stats["quantized"],
                     "convrot_groupsize": CONVROT}
 
     # ---- tokenizer and metadata -------------------------------------------------------------------------------------------------
@@ -1001,6 +1017,9 @@ def main(argv=None):
     common(p)
     p.add_argument("--variants", default="bf16", help=f"comma list of {VARIANTS}")
     p.add_argument("--keep-bf16", default="", help=f"comma list of groups to leave unquantized: {QUANT_GROUPS}")
+    p.add_argument("--weight-only", default="",
+                   help=f"comma list of groups whose layers multiply in the compute dtype (int8/int4 weights, no "
+                        f"activation quantization): {QUANT_GROUPS}")
     p.add_argument("--w4a8-int8-layers", default=",".join(map(str, W4A8_INT8_LAYERS)),
                    help="language-model layers whose MLP and DeltaNet projections stay int8 in w4a8_convrot")
     p.add_argument("--codec", choices=("auto", "pure"), default="auto", help="pure: skip comfy_kitchen (bit-exact codec)")

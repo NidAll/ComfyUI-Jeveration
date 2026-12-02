@@ -292,6 +292,24 @@ class QuantizedLayers(unittest.TestCase):
             rel = ((out - ref).norm() / ref.norm()).item()
             self.assertLess(rel, tol, f"{fn.__name__}: relative error {rel:.3f}")
 
+    def test_weight_only_layers_multiply_in_the_compute_dtype(self):
+        """full_precision_matrix_mult: ComfyUI keeps the int8/int4 weight and multiplies x by its dequantization"""
+        import json as _json
+        Q = _script()
+        g = torch.Generator().manual_seed(11)
+        w, x = torch.randn(64, 512, generator=g) * 0.05, torch.randn(4, 512, generator=g).bfloat16()
+        for fn, kind in ((Q.quant_int8, "int8"), (Q.quant_w4a8, "w4a8")):
+            fields = fn(w, "pure")
+            fields["comfy_quant"] = Q.json_u8(Q.quant_conf(kind, weight_only=True))
+            self.assertTrue(_json.loads(bytes(fields["comfy_quant"].tolist()))["full_precision_matrix_mult"])
+            lin = self._linear(fields, 64, 512)
+            self.assertTrue(lin._full_precision_mm, kind)
+            with torch.no_grad():
+                out = lin(x)
+                ref = torch.nn.functional.linear(x, lin.weight.dequantize().to(torch.bfloat16))
+            self.assertEqual((out.float() - ref.float()).abs().max().item(), 0.0, kind)
+            self.assertFalse(self._linear(fn(w, "pure"), 64, 512)._full_precision_mm, kind)
+
     def test_recorded_error_uses_the_native_dequantization(self):
         Q = _script()
         w = torch.randn(32, 512, generator=torch.Generator().manual_seed(8)) * 0.05

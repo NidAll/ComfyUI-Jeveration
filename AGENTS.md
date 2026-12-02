@@ -13,7 +13,7 @@ instead of copying them.
 - Runtime and V3 nodes exist. They pass parity on tiny models (CPU, and the backbone on CUDA) and run end to end on
   random weights. They have **not** run on the real checkpoint yet: the notebook's bf16 baseline (cell 5) is the first
   real check.
-- The int8_convrot and w4a8_convrot builds are implemented and tested on CPU. Kaggle has not built them yet.
+- Per the T4 sweep the notebook builds int8 only (vision bf16, LM + head weight-only); W4A8 RTN failed, off by default.
 
 ## Layout
 
@@ -50,7 +50,8 @@ instead of copying them.
   - Which weights get which format: `quant_kind` in the script. W4A8 is applied only to LM MLP and DeltaNet
     qkv/z/out_proj, except layers 0, 1, 30 and 31 (`--w4a8-int8-layers`), which stay int8. Every other big linear is
     int8. Norms, convs, biases, positional/adaLN tensors, DeltaNet a/b and the fp32 heads keep their precision.
-    `--keep-bf16 <groups>` skips whole groups; the notebook keeps `vision` in bf16 (int8 there failed I2I).
+    `--keep-bf16 <groups>` skips whole groups; `--weight-only <groups>` adds `full_precision_matrix_mult` (int8
+    storage, bf16 matmul). Notebook: `--keep-bf16 vision --weight-only lm,head`.
   - The build JSON records each quantized weight's relative error.
 
 ## Contracts

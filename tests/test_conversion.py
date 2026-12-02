@@ -201,11 +201,27 @@ class ConversionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 Q.plan_checkpoint(args, "int8_convrot")
 
-    def _build_quant(self, variant, codec):
+    def test_weight_only_groups_are_flagged_per_layer(self):
+        f, info, _, _ = self._build_quant("int8_convrot", "pure", weight_only="lm")
+        layout = json.loads(f.metadata()["quant_layout"])
+        self.assertEqual(layout["weight_only"], ["lm"])
+        conf = lambda k: json.loads(bytes(f.get_tensor(k).tolist()))                     # noqa: E731
+        self.assertTrue(conf("lm.model.layers.0.mlp.down_proj.comfy_quant")["full_precision_matrix_mult"])
+        self.assertTrue(conf("lm.model.layers.1.self_attn.q_proj.comfy_quant")["full_precision_matrix_mult"])
+        self.assertNotIn("full_precision_matrix_mult", conf("lm.model.embed_tokens.comfy_quant"))
+        self.assertGreater(info["quantized"]["lm/int8/weight_only"], 0)
+        with tempfile.TemporaryDirectory() as d:
+            args, *_ = make_fixture(d, True, TINY_Q)
+            args.weight_only, args.keep_bf16 = "lm,visoin", "vision,head,decoder,clip_text"
+            with self.assertRaises(SystemExit):
+                Q.plan_checkpoint(args, "int8_convrot")
+
+    def _build_quant(self, variant, codec, weight_only=""):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         args, lm, ema, *_ = make_fixture(d.name, True, TINY_Q)
         args.variants, args.codec, args.w4a8_int8_layers = variant, codec, ""
+        args.weight_only = weight_only
         args.keep_bf16 = "vision,head,decoder,clip_text"          # the fixture's other modules are too narrow for ConvRot
         Q.cmd_build(args)
         out = Path(args.out_dir)

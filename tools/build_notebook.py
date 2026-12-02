@@ -23,7 +23,7 @@ def pack_files():
 
 INTRO = """# Jeveration → ComfyUI quantized checkpoints (Kaggle, 2× T4)
 
-Builds the **int8 ConvRot** and **W4A8 ConvRot** single-file checkpoints of
+Builds the **int8 ConvRot** single-file checkpoint (and, if added to `VARIANTS`, the **W4A8 ConvRot** one) of
 **[Jeveration](https://huggingface.co/linlinlinlinsdada/Jeveration)** for the **ComfyUI-Jeveration** node pack, validates
 every file through the pack's own ComfyUI runtime against the fp32 reference, and publishes the files that pass
 to the **public** `NidAll/Jeveration-ComfyUI` (the bf16 file and the reference are already there); every upload is visible at once.
@@ -33,13 +33,18 @@ to the **public** `NidAll/Jeveration-ComfyUI` (the bf16 file and the reference a
 | setup | 1–3 | config; pinned installs + ComfyUI @ `{commit}` + the pack runtime; a quantized-layer smoke test on the GPU |
 | fetch | 4 | the pinned source weights and the published `reference/` |
 | bf16 baseline | 5 | validates the published bf16 file with the pack runtime (proves the runtime before any quantization) |
-| build + validate + publish | 6 | per variant: build → validate → model card → upload → delete; W4A8 retries once with its worst layers promoted to int8 |
+| build + validate + publish | 6 | per variant: build → validate → model card → upload → delete; W4A8 (off by default) retries once with its worst layers promoted to int8 |
 | summary | 7 | gate table |
 
 Gates against the fp32 reference with the same random states (plan §7): mean code KL ≤ 0.02 / 0.04 / 0.10 for bf16 / int8 /
 W4A8 and decoder PSNR ≥ 40 dB on the gold codes block an upload; the dense gates are advisory. T4 is sm75: int8 runs its
 native int8 matmul here, but W4A8 falls back to dequantized weights (its int8-activation kernel needs sm80+), so the W4A8
 numbers here do not include activation quantization.
+
+The int8 layout comes from the sensitivity sweep (`kaggle_sweep_jeveration.ipynb`): the vision tower stays bf16 and the
+LM and image head are int8 **weight-only** (int8 storage, dequantized to bf16 for the matmul), because int8 activations
+in the LM pushed image-to-image code KL to 0.085 while weight-only kept it at 0.035. W4A8 (round-to-nearest 4-bit) was
+at code KL 0.79 even weight-only, so it is not built by default.
 
 **Before you run:** Settings → Accelerator **GPU T4 ×2**, Internet **on**. Add-ons → Secrets: `HF_TOKEN` (write access).
 Run all cells in order. Everything goes to `/tmp/jev` (outside the 20 GB `/kaggle/working` limit).
@@ -53,7 +58,9 @@ import torch
 HF_REPO_ID = "NidAll/Jeveration-ComfyUI"
 HF_PRIVATE = False         # the repo is public; only applies if it has to be created
 UPLOAD_TO_HF = True
-VARIANTS = ["int8_convrot", "w4a8_convrot"]
+# W4A8 is off: in the sweep its 4-bit weights alone put image-to-image code KL at 0.79 (gate 0.10) and text to image at
+# 0.10; every LM part and every 8-layer range failed on its own. Add "w4a8_convrot" only to re-measure.
+VARIANTS = ["int8_convrot"]
 VALIDATE_BF16 = True          # downloads the published bf16 file (~11 GB) and checks the pack runtime against the reference
 STOP_IF_BF16_FAILS = True     # a failing bf16 baseline means a runtime problem: quantized numbers would mean nothing
 VALIDATE_DTYPE = "bf16"       # compute dtype of the validation (the gates were set for bf16)
@@ -62,6 +69,10 @@ AUTO_PROMOTE = 4              # W4A8: when its gate fails, rebuild once with thi
 # with it in int8, image-to-image code KL was 0.25 (style tasks up to 0.87) and segmentation drifted 8 points, while
 # text to image, which skips the vision tower, passed (KL 0.018). +0.33 GB per file.
 KEEP_BF16 = ["vision"]
+# groups stored int8 but multiplied in the compute dtype (ComfyUI dequantizes them; activations stay bf16). Sweep, vision
+# in bf16: LM + head with int8 activations gave image-to-image code KL 0.087, weight-only 0.035 (gate 0.04). Costs the
+# int8-matmul speed-up on those layers, keeps the memory saving.
+WEIGHT_ONLY = ["lm", "head"]
 UPLOAD_FAILED = False         # upload a variant that fails a blocking gate anyway
 DELETE_AFTER_UPLOAD = True
 COMFY_COMMIT = "{commit}"
@@ -176,14 +187,35 @@ if VALIDATE_BF16:
 '''
 
 BUILD = '''# === Cell 6: build -> validate -> model card -> upload -> delete, one variant at a time ===
-LAYOUT_ROWS = """| component | `int8_convrot` | `w4a8_convrot` |
-|---|---|---|
-| LM MLP gate/up/down, DeltaNet qkv/z/out_proj | int8 per-channel, ConvRot 256 | W4A8: int4 Lloyd-Max codes, fp8 group-16 scales, ConvRot 256; layers {int8_layers} int8 |
-| LM full-attention q/k/v/o | int8 ConvRot | int8 ConvRot |
-| `embed_tokens` | int8 per-row ConvRot | int8 per-row ConvRot |
-| vision tower | {vision} | {vision} |
-| image-head blocks, decoder transformers, CLIP text linears | int8 ConvRot | int8 ConvRot |
-| norms, convs, biases, positional/adaLN tensors, DeltaNet a/b, logit + dense heads | as in bf16 | as in bf16 |"""
+LAYOUT = [  # (component, int8_convrot, w4a8_convrot, group)
+    ("LM MLP gate/up/down, DeltaNet qkv/z/out_proj", "int8 per-channel, ConvRot 256",
+     "W4A8: int4 Lloyd-Max codes, fp8 group-16 scales, ConvRot 256; layers {int8_layers} int8", "lm"),
+    ("LM full-attention q/k/v/o", "int8 ConvRot", "int8 ConvRot", "lm"),
+    ("`embed_tokens`", "int8 per-row ConvRot", "int8 per-row ConvRot", "embed"),
+    ("vision tower", "int8 ConvRot", "int8 ConvRot", "vision"),
+    ("image-head blocks", "int8 ConvRot", "int8 ConvRot", "head"),
+    ("decoder transformers", "int8 ConvRot", "int8 ConvRot", "decoder"),
+    ("CLIP text linears", "int8 ConvRot", "int8 ConvRot", "clip_text"),
+    ("norms, convs, biases, positional/adaLN tensors, DeltaNet a/b, logit + dense heads", "as in bf16", "as in bf16", None),
+]
+
+def layout_table(int8_layers):
+    cols = [v for v in ("int8_convrot", "w4a8_convrot") if v in VARIANTS]
+    lines = ["| component | " + " | ".join(f"`{v}`" for v in cols) + " |", "|---" * (len(cols) + 1) + "|"]
+    for comp, i8, w4, group in LAYOUT:
+        cells = []
+        for v in cols:
+            c = (i8 if v == "int8_convrot" else w4).replace("{int8_layers}", ", ".join(map(str, int8_layers)))
+            if group in KEEP_BF16:
+                c = "bf16 (kept)"
+            elif group in WEIGHT_ONLY:
+                c += "; weight-only (bf16 matmul)"
+            cells.append(c)
+        lines.append(f"| {comp} | " + " | ".join(cells) + " |")
+    return chr(10).join(lines)
+
+FILE_ROWS = {"int8_convrot": "| `jeveration_int8_convrot.safetensors` | int8 ConvRot weights (ComfyUI-native `comfy_quant`) |",
+             "w4a8_convrot": "| `jeveration_w4a8_convrot.safetensors` | W4A8 ConvRot hybrid (ComfyUI-native `comfy_quant`) |"}
 
 def card(reports, int8_layers):
     rows = []
@@ -195,17 +227,23 @@ def card(reports, int8_layers):
                     f"{'pass' if r.get('passed') else 'FAIL'} |")
     dev = next((r for r in reports.values() if r.get("device")), {})
     device, cdtype = dev.get("device", "?"), dev.get("compute_dtype", "?")
-    layout = LAYOUT_ROWS.replace("{int8_layers}", ", ".join(map(str, int8_layers)))
-    layout = layout.replace("{vision}", "bf16 (kept: int8 hurt image-conditioned tasks)" if "vision" in KEEP_BF16 else "int8 ConvRot")
-    others = [g for g in KEEP_BF16 if g != "vision"]
-    if others:
-        layout += chr(10) + chr(10) + "Also kept in bf16: " + ", ".join(others) + "."
+    layout = layout_table(int8_layers)
+    notes = []
+    if KEEP_BF16:
+        notes.append("Kept in bf16: " + ", ".join(KEEP_BF16) + " (int8 there hurt the image-conditioned tasks).")
+    if WEIGHT_ONLY:
+        notes.append("Weight-only groups (" + ", ".join(WEIGHT_ONLY) + ") store int8 weights that ComfyUI dequantizes "
+                     "for a bf16 matmul: int8 activations there raised image-to-image code KL past the gate.")
+    if notes:
+        layout += chr(10) + chr(10) + " ".join(notes)
+    files = chr(10).join(FILE_ROWS[v] for v in ("int8_convrot", "w4a8_convrot") if v in VARIANTS)
+    tags = ", ".join(["int8"] + (["w4a8"] if "w4a8_convrot" in VARIANTS else []))
     table = chr(10).join(rows)
     return f"""---
 license: apache-2.0
 base_model: linlinlinlinsdada/Jeveration
 pipeline_tag: text-to-image
-tags: [comfyui, jeveration, text-to-image, image-to-image, depth-estimation, image-segmentation, int8, w4a8]
+tags: [comfyui, jeveration, text-to-image, image-to-image, depth-estimation, image-segmentation, {tags}]
 ---
 
 # Jeveration for ComfyUI (native checkpoints)
@@ -221,8 +259,7 @@ rank-256 LoRA.
 | file | what |
 |---|---|
 | `jeveration_bf16.safetensors` | the full model in bf16 (LoRA merged in fp32 first); logit heads fp32, codebook fp16 |
-| `jeveration_int8_convrot.safetensors` | int8 ConvRot weights (ComfyUI-native `comfy_quant`) |
-| `jeveration_w4a8_convrot.safetensors` | W4A8 ConvRot hybrid (ComfyUI-native `comfy_quant`) |
+{files}
 | `reference/` | fp32 gold outputs of the original pipeline with the random states recorded |
 | `report_*.json`, `jeveration_*.json` | validation reports; build records with each weight's relative quantization error |
 
@@ -281,7 +318,7 @@ for variant in VARIANTS:
     for attempt in range(2):
         run("build", "--variants", variant, "--jeveration-dir", JEV, "--qwen-dir", QWEN, "--tatitok-dir", TAT,
             "--clip-dir", CLIP, "--out-dir", OUT, "--merge-device", "cuda:0", "--w4a8-int8-layers", ",".join(map(str, layers)),
-            "--keep-bf16", ",".join(KEEP_BF16))
+            "--keep-bf16", ",".join(KEEP_BF16), "--weight-only", ",".join(WEIGHT_ONLY))
         path = OUT / f"jeveration_{variant}.safetensors"
         ok, REPORTS[variant] = validate(path, variant)
         print(variant, "PASSED" if ok else "FAILED", json.dumps(REPORTS[variant].get("summary"), indent=1))

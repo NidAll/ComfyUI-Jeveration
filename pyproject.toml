@@ -1,0 +1,15 @@
+[project]
+name = "comfyui-jeveration"
+description = "Native ComfyUI nodes for Jeveration: one-pass text-to-image, image-to-image and dense prediction on ComfyUI's Qwen3.5 layers, with bf16 / int8 ConvRot / W4A8 ConvRot checkpoints."
+version = "0.0.1"
+license = { file = "LICENSE" }
+dependencies = [
+    "safetensors>=0.4.3",
+    "tokenizers>=0.20.0",
+    "numpy>=1.24.0",
+]
+
+[tool.comfy]
+PublisherId = "nidall"
+DisplayName = "ComfyUI-Jeveration"
+Icon = ""

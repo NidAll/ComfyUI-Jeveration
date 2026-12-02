@@ -1,0 +1,14 @@
+ComfyUI-Jeveration
+Native ComfyUI integration and conversion tooling for Jeveration (Apache License 2.0).
+
+Jeveration, by Yuhe Liu, Qi Li, Shihua Zhang and Xinchao Wang
+(https://github.com/Carol-lyh/Jeveration, https://huggingface.co/linlinlinlinsdada/Jeveration), Apache License 2.0.
+The model definitions, prompt formats and conversion logic here follow its released inference code.
+
+Models the checkpoints are built from, each under its own license:
+- Qwen3.5-4B, Qwen team, Alibaba Cloud (https://huggingface.co/Qwen/Qwen3.5-4B), Apache License 2.0.
+- TA-TiTok tokenizer, ByteDance (https://huggingface.co/turkeyju/tokenizer_tatitok_bl128_vq,
+  https://github.com/bytedance/1d-tokenizer), Apache License 2.0.
+- CLIP ViT-L/14-336, OpenAI (https://huggingface.co/timm/vit_large_patch14_clip_336.openai).
+
+No endorsement by the Jeveration authors, Alibaba, ByteDance, OpenAI, Hugging Face or Comfy-Org is implied.

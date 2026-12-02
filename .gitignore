@@ -4,3 +4,4 @@ __pycache__/
 /work/
 *.safetensors
 *.pt
+/docs/PLAN.md

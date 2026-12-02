@@ -36,7 +36,7 @@ to the **public** `NidAll/Jeveration-ComfyUI` (the bf16 file and the reference a
 | build + validate + publish | 6 | per variant: build → validate → model card → upload → delete; W4A8 (off by default) retries once with its worst layers promoted to int8 |
 | summary | 7 | gate table |
 
-Gates against the fp32 reference with the same random states (plan §7): mean code KL ≤ 0.02 / 0.04 / 0.10 for bf16 / int8 /
+Gates against the fp32 reference with the same random states: mean code KL ≤ 0.02 / 0.04 / 0.10 for bf16 / int8 /
 W4A8 and decoder PSNR ≥ 40 dB on the gold codes block an upload; the dense gates are advisory. T4 is sm75: int8 runs its
 native int8 matmul here, but W4A8 falls back to dequantized weights (its int8-activation kernel needs sm80+), so the W4A8
 numbers here do not include activation quantization.

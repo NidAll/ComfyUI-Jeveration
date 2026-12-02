@@ -1,7 +1,7 @@
 # Native Jeveration owner
 
 Native ComfyUI pack for Jeveration (frozen Qwen3.5-4B + rank-256 LoRA that returns a 512² image, an image-to-image result
-or dense maps in one backbone pass) and its Kaggle conversion notebook. Plan and evidence: [docs/PLAN.md](docs/PLAN.md).
+or dense maps in one backbone pass) and its Kaggle conversion notebook. Plan and evidence: `docs/PLAN.md` (local only, not tracked).
 
 Keep the runtime, nodes, conversion script, notebook and tests in this package. Do not edit ComfyUI core and do not
 monkey-patch `comfy.model_detection` or `comfy.supported_models`. Import the native `comfy.text_encoders.qwen35` layers

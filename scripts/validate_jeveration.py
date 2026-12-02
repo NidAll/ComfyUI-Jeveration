@@ -9,7 +9,7 @@ is fed the same state and its code logits are compared directly; no RNG has to m
     decoders         our decoders on the gold codes vs the gold images (PSNR, uint8)
     dense            seg agreement mIoU / pixel share, depth MAE (m), normal mean angle (deg), all vs the fp32 maps
 
-Gates (plan section 7): code KL and decoder PSNR block; the dense gates are advisory (the reference images carry no
+Gates: code KL and decoder PSNR block; the dense gates are advisory (the reference images carry no
 labels, so they bound the distance to the fp32 maps instead of a metric delta). Exit status 1 when a blocking gate fails.
 
     python validate_jeveration.py --comfy-root ComfyUI --checkpoint jeveration_int8_convrot.safetensors \

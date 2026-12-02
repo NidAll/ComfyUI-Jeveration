@@ -1,0 +1,78 @@
+{
+  "2": {
+    "class_type": "JeverationLoader",
+    "inputs": {
+      "model_name": "jeveration_int8_convrot.safetensors",
+      "tasks": "dense_prediction",
+      "compute_dtype": "auto"
+    },
+    "_meta": {
+      "title": "Load Jeveration"
+    }
+  },
+  "3": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "example.png"
+    },
+    "_meta": {
+      "title": "LoadImage"
+    }
+  },
+  "4": {
+    "class_type": "JeverationDensePredict",
+    "inputs": {
+      "segmentation": true,
+      "depth": true,
+      "normals": true,
+      "seg_overlay": 0.15,
+      "jeveration": [
+        "2",
+        0
+      ],
+      "image": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Jeveration Dense Predict"
+    }
+  },
+  "5": {
+    "class_type": "PreviewImage",
+    "inputs": {
+      "images": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Preview segmentation"
+    }
+  },
+  "6": {
+    "class_type": "PreviewImage",
+    "inputs": {
+      "images": [
+        "4",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Preview depth"
+    }
+  },
+  "7": {
+    "class_type": "PreviewImage",
+    "inputs": {
+      "images": [
+        "4",
+        2
+      ]
+    },
+    "_meta": {
+      "title": "Preview normals"
+    }
+  }
+}

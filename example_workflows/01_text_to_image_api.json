@@ -1,0 +1,44 @@
+{
+  "2": {
+    "class_type": "JeverationLoader",
+    "inputs": {
+      "model_name": "jeveration_int8_convrot.safetensors",
+      "tasks": "text_to_image",
+      "compute_dtype": "auto"
+    },
+    "_meta": {
+      "title": "Load Jeveration"
+    }
+  },
+  "3": {
+    "class_type": "JeverationTextToImage",
+    "inputs": {
+      "prompt": "a lighthouse on a rocky coast at dusk, warm light in the windows, waves breaking, oil painting",
+      "seed": 42,
+      "batch_size": 1,
+      "seed_mode": "comfy",
+      "temperature": 1.0,
+      "top_k": 0,
+      "jeveration": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Jeveration Text to Image"
+    }
+  },
+  "4": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "Jeveration/t2i",
+      "images": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "SaveImage"
+    }
+  }
+}

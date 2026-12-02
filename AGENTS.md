@@ -10,10 +10,8 @@ instead of copying them.
 ## Status
 
 - Phase 1 (conversion, reference, bf16 build) is done; the bf16 file and the fp32 reference are on HF.
-- Runtime and V3 nodes exist. They pass parity on tiny models (CPU, and the backbone on CUDA) and run end to end on
-  random weights. They have **not** run on the real checkpoint yet: the notebook's bf16 baseline (cell 5) is the first
-  real check.
-- Per the T4 sweep the notebook builds int8 only (vision bf16, LM + head weight-only); W4A8 RTN failed, off by default.
+- Runtime and V3 nodes pass the Kaggle gates on the real bf16 and int8_convrot files (both on HF); never run in a
+  local ComfyUI (no weights here). int8 = vision bf16, LM + head weight-only (T4 sweep); W4A8 RTN failed, off.
 
 ## Layout
 
@@ -25,7 +23,8 @@ instead of copying them.
 - `scripts/quantize_jeveration.py` (inspect, reference, build), `scripts/validate_jeveration.py` (the runtime on a
   checkpoint vs `reference.safetensors` → report + gates), `scripts/sweep_jeveration.py` (quantize parts of the bf16
   file in memory → per-part code KL; notebook `kaggle_sweep_jeveration.ipynb`), `tools/build_notebook.py` (writes both
-  notebooks, embedding the scripts and `jeveration/*.py` except `nodes.py`).
+  notebooks, embedding the scripts and `jeveration/*.py` except `nodes.py`), `tools/build_workflows.py` (writes
+  `example_workflows/` UI + API from the node schemas; a test checks them with ComfyUI's prompt validator).
 
 ## Checkpoint schema (`comfy-jeveration-v1`, one safetensors file)
 

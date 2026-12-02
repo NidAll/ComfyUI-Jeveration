@@ -1,0 +1,59 @@
+{
+  "2": {
+    "class_type": "JeverationLoader",
+    "inputs": {
+      "model_name": "jeveration_int8_convrot.safetensors",
+      "tasks": "text_and_image_to_image",
+      "compute_dtype": "auto"
+    },
+    "_meta": {
+      "title": "Load Jeveration"
+    }
+  },
+  "3": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "example.png"
+    },
+    "_meta": {
+      "title": "LoadImage"
+    }
+  },
+  "4": {
+    "class_type": "JeverationImageToImage",
+    "inputs": {
+      "task": "ghibli",
+      "caption": "",
+      "wording": 0,
+      "seed": 42,
+      "batch_size": 1,
+      "seed_mode": "comfy",
+      "temperature": 1.0,
+      "top_k": 0,
+      "jeveration": [
+        "2",
+        0
+      ],
+      "image": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Jeveration Image to Image"
+    }
+  },
+  "5": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "Jeveration/i2i",
+      "images": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "SaveImage"
+    }
+  }
+}

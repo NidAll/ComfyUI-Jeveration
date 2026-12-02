@@ -1,0 +1,268 @@
+{
+  "last_node_id": 6,
+  "last_link_id": 5,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        360
+      ],
+      "size": [
+        380,
+        200
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote"
+      },
+      "widgets_values": [
+        "## Jeveration: decode the same codes again\n\nPut `jeveration_int8_convrot.safetensors` (or the bf16 file) from [NidAll/Jeveration-ComfyUI](https://huggingface.co/NidAll/Jeveration-ComfyUI) in `ComfyUI/models/jeveration/`.\n\nThe decoder reads a text as well as the codes. **Decode Codes** re-decodes one set of codes with a different text, without running the backbone again."
+      ]
+    },
+    {
+      "id": 2,
+      "type": "JeverationLoader",
+      "pos": [
+        40,
+        60
+      ],
+      "size": [
+        380,
+        130
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "jeveration",
+          "type": "JEVERATION",
+          "links": [
+            1,
+            3
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "JeverationLoader"
+      },
+      "widgets_values": [
+        "jeveration_int8_convrot.safetensors",
+        "text_to_image",
+        "auto"
+      ],
+      "title": "Load Jeveration"
+    },
+    {
+      "id": 3,
+      "type": "JeverationTextToImage",
+      "pos": [
+        460,
+        60
+      ],
+      "size": [
+        380,
+        260
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "jeveration",
+          "type": "JEVERATION",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "codes",
+          "type": "JEV_CODES",
+          "links": [
+            4
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "JeverationTextToImage"
+      },
+      "widgets_values": [
+        "a small wooden cabin in a pine forest, morning fog",
+        7,
+        "fixed",
+        1,
+        "comfy",
+        1.0,
+        0
+      ],
+      "title": "Jeveration Text to Image"
+    },
+    {
+      "id": 4,
+      "type": "PreviewImage",
+      "pos": [
+        880,
+        60
+      ],
+      "size": [
+        320,
+        360
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "PreviewImage"
+      },
+      "widgets_values": [],
+      "title": "Preview original text"
+    },
+    {
+      "id": 5,
+      "type": "JeverationDecodeCodes",
+      "pos": [
+        460,
+        380
+      ],
+      "size": [
+        380,
+        180
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "jeveration",
+          "type": "JEVERATION",
+          "link": 3
+        },
+        {
+          "name": "codes",
+          "type": "JEV_CODES",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": [
+            5
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "JeverationDecodeCodes"
+      },
+      "widgets_values": [
+        "a small wooden cabin in a pine forest, deep winter snow, night"
+      ],
+      "title": "Jeveration Decode Codes"
+    },
+    {
+      "id": 6,
+      "type": "PreviewImage",
+      "pos": [
+        1220,
+        60
+      ],
+      "size": [
+        320,
+        360
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 5
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "PreviewImage"
+      },
+      "widgets_values": [],
+      "title": "Preview new text"
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "JEVERATION"
+    ],
+    [
+      2,
+      3,
+      0,
+      4,
+      0,
+      "IMAGE"
+    ],
+    [
+      3,
+      2,
+      0,
+      5,
+      0,
+      "JEVERATION"
+    ],
+    [
+      4,
+      3,
+      1,
+      5,
+      1,
+      "JEV_CODES"
+    ],
+    [
+      5,
+      5,
+      0,
+      6,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.9,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

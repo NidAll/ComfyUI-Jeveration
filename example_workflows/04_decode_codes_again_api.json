@@ -1,0 +1,72 @@
+{
+  "2": {
+    "class_type": "JeverationLoader",
+    "inputs": {
+      "model_name": "jeveration_int8_convrot.safetensors",
+      "tasks": "text_to_image",
+      "compute_dtype": "auto"
+    },
+    "_meta": {
+      "title": "Load Jeveration"
+    }
+  },
+  "3": {
+    "class_type": "JeverationTextToImage",
+    "inputs": {
+      "prompt": "a small wooden cabin in a pine forest, morning fog",
+      "seed": 7,
+      "batch_size": 1,
+      "seed_mode": "comfy",
+      "temperature": 1.0,
+      "top_k": 0,
+      "jeveration": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Jeveration Text to Image"
+    }
+  },
+  "4": {
+    "class_type": "PreviewImage",
+    "inputs": {
+      "images": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Preview original text"
+    }
+  },
+  "5": {
+    "class_type": "JeverationDecodeCodes",
+    "inputs": {
+      "text_override": "a small wooden cabin in a pine forest, deep winter snow, night",
+      "jeveration": [
+        "2",
+        0
+      ],
+      "codes": [
+        "3",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Jeveration Decode Codes"
+    }
+  },
+  "6": {
+    "class_type": "PreviewImage",
+    "inputs": {
+      "images": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Preview new text"
+    }
+  }
+}

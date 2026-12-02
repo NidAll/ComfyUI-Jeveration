@@ -197,6 +197,9 @@ class ConversionTests(unittest.TestCase):
             args, *_ = make_fixture(d, True)
             with self.assertRaises(SystemExit):
                 Q.plan_checkpoint(args, "nf4")
+            args.keep_bf16 = "visoin"
+            with self.assertRaises(SystemExit):
+                Q.plan_checkpoint(args, "int8_convrot")
 
     def _build_quant(self, variant, codec):
         d = tempfile.TemporaryDirectory()

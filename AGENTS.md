@@ -49,7 +49,7 @@ instead of copying them.
   - Which weights get which format: `quant_kind` in the script. W4A8 is applied only to LM MLP and DeltaNet
     qkv/z/out_proj, except layers 0, 1, 30 and 31 (`--w4a8-int8-layers`), which stay int8. Every other big linear is
     int8. Norms, convs, biases, positional/adaLN tensors, DeltaNet a/b and the fp32 heads keep their precision.
-    `--keep-bf16 <groups>` skips whole groups.
+    `--keep-bf16 <groups>` skips whole groups; the notebook keeps `vision` in bf16 (int8 there failed I2I).
   - The build JSON records each quantized weight's relative error.
 
 ## Contracts

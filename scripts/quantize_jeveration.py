@@ -683,6 +683,8 @@ def plan_checkpoint(args, variant="bf16"):
 
     # ---- quantized variants: every eligible weight becomes native comfy_quant fields ------------------------------------------
     keep = tuple(g for g in getattr(args, "keep_bf16", "").split(",") if g)
+    if set(keep) - set(QUANT_GROUPS):
+        raise SystemExit(f"--keep-bf16: unknown group(s) {sorted(set(keep) - set(QUANT_GROUPS))}; choose from {QUANT_GROUPS}")
     int8_layers = tuple(int(i) for i in getattr(args, "w4a8_int8_layers", ",".join(map(str, W4A8_INT8_LAYERS))).split(",") if i)
     stats["quant_error"] = {}
     entries, stats["quantized"] = quantize_entries(entries, variant, dev, keep, getattr(args, "codec", "auto"), int8_layers,

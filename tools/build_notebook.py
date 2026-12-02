@@ -57,6 +57,10 @@ VALIDATE_BF16 = True          # downloads the published bf16 file (~11 GB) and c
 STOP_IF_BF16_FAILS = True     # a failing bf16 baseline means a runtime problem: quantized numbers would mean nothing
 VALIDATE_DTYPE = "bf16"       # compute dtype of the validation (the gates were set for bf16)
 AUTO_PROMOTE = 4              # W4A8: when its gate fails, rebuild once with this many more LM layers in int8
+# groups left in bf16 in both variants (embed, lm, vision, head, decoder, clip_text). The vision tower stays bf16:
+# with it in int8, image-to-image code KL was 0.25 (style tasks up to 0.87) and segmentation drifted 8 points, while
+# text to image, which skips the vision tower, passed (KL 0.018). +0.33 GB per file.
+KEEP_BF16 = ["vision"]
 UPLOAD_FAILED = False         # upload a variant that fails a blocking gate anyway
 DELETE_AFTER_UPLOAD = True
 COMFY_COMMIT = "{commit}"
@@ -176,7 +180,8 @@ LAYOUT_ROWS = """| component | `int8_convrot` | `w4a8_convrot` |
 | LM MLP gate/up/down, DeltaNet qkv/z/out_proj | int8 per-channel, ConvRot 256 | W4A8: int4 Lloyd-Max codes, fp8 group-16 scales, ConvRot 256; layers {int8_layers} int8 |
 | LM full-attention q/k/v/o | int8 ConvRot | int8 ConvRot |
 | `embed_tokens` | int8 per-row ConvRot | int8 per-row ConvRot |
-| vision tower, image-head blocks, decoder transformers, CLIP text linears | int8 ConvRot | int8 ConvRot |
+| vision tower | {vision} | {vision} |
+| image-head blocks, decoder transformers, CLIP text linears | int8 ConvRot | int8 ConvRot |
 | norms, convs, biases, positional/adaLN tensors, DeltaNet a/b, logit + dense heads | as in bf16 | as in bf16 |"""
 
 def card(reports, int8_layers):
@@ -190,6 +195,10 @@ def card(reports, int8_layers):
     dev = next((r for r in reports.values() if r.get("device")), {})
     device, cdtype = dev.get("device", "?"), dev.get("compute_dtype", "?")
     layout = LAYOUT_ROWS.replace("{int8_layers}", ", ".join(map(str, int8_layers)))
+    layout = layout.replace("{vision}", "bf16 (kept: int8 hurt image-conditioned tasks)" if "vision" in KEEP_BF16 else "int8 ConvRot")
+    others = [g for g in KEEP_BF16 if g != "vision"]
+    if others:
+        layout += chr(10) + chr(10) + "Also kept in bf16: " + ", ".join(others) + "."
     table = chr(10).join(rows)
     return f"""---
 license: apache-2.0
@@ -270,7 +279,8 @@ for variant in VARIANTS:
     layers = list(int8_layers)
     for attempt in range(2):
         run("build", "--variants", variant, "--jeveration-dir", JEV, "--qwen-dir", QWEN, "--tatitok-dir", TAT,
-            "--clip-dir", CLIP, "--out-dir", OUT, "--merge-device", "cuda:0", "--w4a8-int8-layers", ",".join(map(str, layers)))
+            "--clip-dir", CLIP, "--out-dir", OUT, "--merge-device", "cuda:0", "--w4a8-int8-layers", ",".join(map(str, layers)),
+            "--keep-bf16", ",".join(KEEP_BF16))
         path = OUT / f"jeveration_{variant}.safetensors"
         ok, REPORTS[variant] = validate(path, variant)
         print(variant, "PASSED" if ok else "FAILED", json.dumps(REPORTS[variant].get("summary"), indent=1))

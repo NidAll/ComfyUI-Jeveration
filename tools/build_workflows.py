@@ -149,10 +149,13 @@ def image_to_image(g):
 
 
 def dense_prediction(g):
-    g.add("MarkdownNote", (40, 520), {"text": "## Jeveration: dense prediction\n\n" + SETUP + "\n\nIndoor-scene "
-          "segmentation (13 NYU classes), metric depth and surface normals at the input size. The loader's `tasks` "
-          "setting skips the image decoders. `depth_meters` (a MASK output) holds depth in meters."},
-          size=(380, 220))
+    g.add("MarkdownNote", (40, 520), {"text": "## Jeveration: dense prediction\n\n" + SETUP + "\n\n**Load a photo "
+          "of an indoor room** in place of `example.png` (a drawing, kept only so the workflow opens). The dense "
+          "heads were trained only on NYUv2 rooms, 4:3 landscape: portraits, illustrations and outdoor pictures give "
+          "noisy maps, and other aspect ratios are stretched to 768x576.\n\nOutputs: segmentation (13 room "
+          "classes), metric depth and surface normals at the input size; `depth_meters` (a MASK) holds depth in "
+          "meters. The loader's `tasks` setting skips the image decoders."},
+          size=(380, 300))
     load = g.add("JeverationLoader", (40, 60), {"model_name": MODEL, "tasks": "dense_prediction"}, size=(380, 130))
     img = g.add("LoadImage", (40, 220), {"image": "example.png"}, size=(380, 260))
     dense = g.add("JeverationDensePredict", (460, 60), size=(380, 240))

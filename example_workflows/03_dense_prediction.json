@@ -11,7 +11,7 @@
       ],
       "size": [
         380,
-        220
+        300
       ],
       "flags": {},
       "order": 0,
@@ -22,7 +22,7 @@
         "Node name for S&R": "MarkdownNote"
       },
       "widgets_values": [
-        "## Jeveration: dense prediction\n\nPut `jeveration_int8_convrot.safetensors` (or the bf16 file) from [NidAll/Jeveration-ComfyUI](https://huggingface.co/NidAll/Jeveration-ComfyUI) in `ComfyUI/models/jeveration/`.\n\nIndoor-scene segmentation (13 NYU classes), metric depth and surface normals at the input size. The loader's `tasks` setting skips the image decoders. `depth_meters` (a MASK output) holds depth in meters."
+        "## Jeveration: dense prediction\n\nPut `jeveration_int8_convrot.safetensors` (or the bf16 file) from [NidAll/Jeveration-ComfyUI](https://huggingface.co/NidAll/Jeveration-ComfyUI) in `ComfyUI/models/jeveration/`.\n\n**Load a photo of an indoor room** in place of `example.png` (a drawing, kept only so the workflow opens). The dense heads were trained only on NYUv2 rooms, 4:3 landscape: portraits, illustrations and outdoor pictures give noisy maps, and other aspect ratios are stretched to 768x576.\n\nOutputs: segmentation (13 room classes), metric depth and surface normals at the input size; `depth_meters` (a MASK) holds depth in meters. The loader's `tasks` setting skips the image decoders."
       ]
     },
     {

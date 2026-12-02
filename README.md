@@ -6,7 +6,8 @@ merged rank-256 LoRA that makes a whole image, or a set of dense maps, in **one 
 
 - **Text to image**: a prompt becomes 128 image codes, and a TA-TiTok decoder turns them into a 512×512 image.
 - **Image to image**: soft edges (`hed`) or depth map to image, colorization, and anime / Ghibli / watercolor restyling.
-- **Dense prediction**: indoor-scene segmentation (13 NYU classes), metric depth and surface normals.
+- **Dense prediction**: segmentation (13 NYU room classes), metric depth and surface normals of **indoor room
+  photos**. The heads were trained only on NYUv2 (4:3 landscape); other pictures give unreliable maps.
 
 The backbone runs on ComfyUI's own Qwen3.5 layers, with ComfyUI's model management, offloading and native
 `comfy_quant` int8 weights. ComfyUI core is not patched.
@@ -55,7 +56,7 @@ Drag one of these into ComfyUI (they also appear under the pack in the workflow 
 
 - `example_workflows/01_text_to_image.json`
 - `example_workflows/02_image_to_image.json`: Ghibli restyle of ComfyUI's `example.png`
-- `example_workflows/03_dense_prediction.json`
+- `example_workflows/03_dense_prediction.json`: load an indoor room photo in place of `example.png`
 - `example_workflows/04_decode_codes_again.json`: one set of codes decoded with two texts
 
 Each has an `_api.json` twin for the ComfyUI API.

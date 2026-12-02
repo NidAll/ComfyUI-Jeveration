@@ -1,4 +1,6 @@
 """ComfyUI V3 nodes for Jeveration: load, text to image, image to image, dense prediction, decode codes."""
+import logging
+
 import torch
 
 import comfy.model_management as mm
@@ -169,9 +171,12 @@ class JeverationDensePredict(io.ComfyNode):
             node_id="JeverationDensePredict",
             display_name="Jeveration Dense Predict",
             category="jeveration",
-            description="Indoor-scene segmentation (13 NYU classes), metric depth and surface normals at the input size. "
-                        "The vision tower and the shared prompt prefix run once for all chosen tasks.",
-            inputs=[Jeveration.Input("jeveration"), io.Image.Input("image"),
+            description="Segmentation (13 NYU room classes), metric depth and surface normals at the input size. Trained "
+                        "only on NYUv2 indoor room photos (4:3 landscape): portraits, illustrations and outdoor pictures "
+                        "give unreliable maps. Like upstream, the input is resized to 768x576, so other aspect ratios "
+                        "are stretched. The vision tower and the shared prompt prefix run once for all chosen tasks.",
+            inputs=[Jeveration.Input("jeveration"),
+                    io.Image.Input("image", tooltip="a photo of an indoor room, ideally 4:3 landscape (e.g. 640x480)"),
                     io.Boolean.Input("segmentation", default=True),
                     io.Boolean.Input("depth", default=True),
                     io.Boolean.Input("normals", default=True),
@@ -191,6 +196,10 @@ class JeverationDensePredict(io.ComfyNode):
         if not tasks:
             raise ValueError("choose at least one of segmentation, depth or normals")
         n, h, w = image.shape[:3]
+        hh, ww = C.DENSE_INPUT_HW
+        if abs((w / h) / (ww / hh) - 1) > 0.15:
+            logging.warning(f"Jeveration Dense Predict: the input is {w}x{h}; the model was trained on {ww}x{hh} (4:3 "
+                            f"landscape) indoor photos, so this picture is stretched and the maps are less reliable")
         blank = torch.zeros(n, h, w, 3)
         seg_v, depth_v, norm_v = blank.clone(), blank.clone(), blank.clone()
         mask, meters = torch.zeros(n, h, w), torch.zeros(n, h, w)

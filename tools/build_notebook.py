@@ -1,85 +1,149 @@
 #!/usr/bin/env python3
-"""Write notebooks/kaggle_quantize_jeveration.ipynb with scripts/quantize_jeveration.py embedded byte-identically.
+"""Write notebooks/kaggle_quantize_jeveration.ipynb with the conversion script, the validator and the pack runtime
+embedded byte-identically.
 
-Run after every change to the script:  python tools/build_notebook.py
+Run after every change to scripts/*.py or jeveration/*.py:  python tools/build_notebook.py
 """
 import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "quantize_jeveration.py"
 NOTEBOOK = ROOT / "notebooks" / "kaggle_quantize_jeveration.ipynb"
-EMBED_MARK = "QUANTIZE_SOURCE = "
+EMBED_MARK = "PACK_FILES = "
+COMFY_COMMIT = "89f6f3d5e3c60deb13d82573bd1aeb85908f12e7"
 
-INTRO = """# Jeveration → ComfyUI checkpoints (Kaggle, 2× T4)
 
-Builds the ComfyUI-native single-file checkpoint of **[Jeveration](https://huggingface.co/linlinlinlinsdada/Jeveration)**
-for the **ComfyUI-Jeveration** node pack, records an fp32 reference, and publishes both **privately** to Hugging Face.
+def pack_files():
+    """-> {relative path: source} of every file the notebook writes"""
+    files = ["scripts/quantize_jeveration.py", "scripts/validate_jeveration.py"]
+    files += sorted(str(p.relative_to(ROOT)) for p in (ROOT / "jeveration").glob("*.py") if p.name != "nodes.py")
+    return {f: (ROOT / f).read_text(encoding="utf-8") for f in files}
 
-| step | cell | output |
+
+INTRO = """# Jeveration → ComfyUI quantized checkpoints (Kaggle, 2× T4)
+
+Builds the **int8 ConvRot** and **W4A8 ConvRot** single-file checkpoints of
+**[Jeveration](https://huggingface.co/linlinlinlinsdada/Jeveration)** for the **ComfyUI-Jeveration** node pack, validates
+every file through the pack's own ComfyUI runtime against the fp32 reference, and publishes the files that pass
+to the **public** `NidAll/Jeveration-ComfyUI` (the bf16 file and the reference are already there); every upload is visible at once.
+
+| step | cell | what |
 |---|---|---|
-| inspect | 4 | `inventory.json`: every tensor of the three `.pt` files, checked against the architecture; sha256 of the downloads |
-| reference | 5 | `reference.safetensors` + PNGs: fp32 gold logits, codes and images (32 text-to-image, 12 image-to-image, 4 dense) with recorded random states |
-| build | 6 | `jeveration_bf16.safetensors` (~11.7 GB): Qwen3.5-4B with the LoRA merged in fp32, heads, decoders, CLIP text, tokenizer |
-| publish | 7 | model card first, then the files; each built checkpoint is deleted after upload |
+| setup | 1–3 | config; pinned installs + ComfyUI @ `{commit}` + the pack runtime; a quantized-layer smoke test on the GPU |
+| fetch | 4 | the pinned source weights and the published `reference/` |
+| bf16 baseline | 5 | validates the published bf16 file with the pack runtime (proves the runtime before any quantization) |
+| build + validate + publish | 6 | per variant: build → validate → model card → upload → delete; W4A8 retries once with its worst layers promoted to int8 |
+| summary | 7 | gate table |
 
-int8 ConvRot and W4A8 ConvRot builds come in a later version of this notebook.
+Gates against the fp32 reference with the same random states (plan §7): mean code KL ≤ 0.02 / 0.04 / 0.10 for bf16 / int8 /
+W4A8 and decoder PSNR ≥ 40 dB on the gold codes block an upload; the dense gates are advisory. T4 is sm75: int8 runs its
+native int8 matmul here, but W4A8 falls back to dequantized weights (its int8-activation kernel needs sm80+), so the W4A8
+numbers here do not include activation quantization.
 
 **Before you run:** Settings → Accelerator **GPU T4 ×2**, Internet **on**. Add-ons → Secrets: `HF_TOKEN` (write access).
-Run all cells in order. Inputs go to `/tmp/jev` (outside the 20 GB `/kaggle/working` limit).
-"""
+Run all cells in order. Everything goes to `/tmp/jev` (outside the 20 GB `/kaggle/working` limit).
+""".replace("{commit}", COMFY_COMMIT[:7])
 
 CONFIG = '''# === Cell 1: configuration and preflight ===
-import os, shutil, subprocess, sys
+import json, os, re, shutil, subprocess, sys
 from pathlib import Path
 import torch
 
 HF_REPO_ID = "NidAll/Jeveration-ComfyUI"
-HF_PRIVATE = True
+HF_PRIVATE = False         # the repo is public; only applies if it has to be created
 UPLOAD_TO_HF = True
-RUN_INSPECT = True
-RUN_REFERENCE = True
-BUILD_BF16 = True
+VARIANTS = ["int8_convrot", "w4a8_convrot"]
+VALIDATE_BF16 = True          # downloads the published bf16 file (~11 GB) and checks the pack runtime against the reference
+STOP_IF_BF16_FAILS = True     # a failing bf16 baseline means a runtime problem: quantized numbers would mean nothing
+VALIDATE_DTYPE = "bf16"       # compute dtype of the validation (the gates were set for bf16)
+AUTO_PROMOTE = 4              # W4A8: when its gate fails, rebuild once with this many more LM layers in int8
+UPLOAD_FAILED = False         # upload a variant that fails a blocking gate anyway
 DELETE_AFTER_UPLOAD = True
+COMFY_COMMIT = "{commit}"
 
 WORK = Path("/tmp/jev")
-IN = WORK / "in"
-OUT = WORK / "out"
-SCRIPTS = WORK / "scripts"
-for d in (IN, OUT, SCRIPTS):
+IN, OUT, PACK, COMFY = WORK / "in", WORK / "out", WORK / "pack", WORK / "ComfyUI"
+for d in (IN, OUT, PACK):
     d.mkdir(parents=True, exist_ok=True)
 
 n_gpu = torch.cuda.device_count()
 print("torch", torch.__version__, "| GPUs:", [torch.cuda.get_device_name(i) for i in range(n_gpu)])
-assert n_gpu >= 2, "Select the GPU T4 x2 accelerator: the fp32 reference needs two 16 GB GPUs."
-DEVICES = "cuda:0,cuda:1"
+assert n_gpu >= 1, "Select a GPU accelerator (T4 x2)."
 free = shutil.disk_usage(WORK).free / 1e9
 ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
 print(f"free disk under {WORK}: {free:.0f} GB | RAM: {ram:.0f} GB")
-assert free > 35, "Need ~18 GB of inputs + ~12 GB for the bf16 file + headroom."
-'''
+assert free > 32, "Need ~18 GB of inputs + ~11.5 GB for the largest file (bf16 check) + headroom."
+'''.replace("{commit}", COMFY_COMMIT)
 
-INSTALL = '''# === Cell 2: install pinned dependencies and write the conversion script ===
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
+INSTALL = '''# === Cell 2: pinned installs, ComfyUI at a fixed commit, the conversion script, validator and pack runtime ===
+if not (COMFY / ".git").is_dir():
+    subprocess.check_call(["git", "clone", "-q", "https://github.com/comfyanonymous/ComfyUI", str(COMFY)])
+subprocess.check_call(["git", "-C", str(COMFY), "checkout", "-q", COMFY_COMMIT])
+reqs = [l.strip() for l in (COMFY / "requirements.txt").read_text().splitlines()
+        if l.strip() and not l.startswith("#") and not re.match(r"(torch|torchvision|torchaudio|comfyui-)", l.strip())]
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *reqs,
                        "transformers==5.12.1", "tokenizers==0.22.2", "huggingface_hub==1.13.0", "click==8.5.1",
-                       "safetensors==0.8.0", "open_clip_torch==3.3.0", "omegaconf==2.3.0", "einops==0.8.1"])
-# flash-linear-attention is deliberately not installed: its Triton kernels need sm80; T4 uses the torch path.
+                       "safetensors==0.8.0", "comfy-kitchen==0.2.42"])
 
-QUANTIZE_SCRIPT = SCRIPTS / "quantize_jeveration.py"
 {embed}
-QUANTIZE_SCRIPT.write_text(QUANTIZE_SOURCE)
-print("wrote", QUANTIZE_SCRIPT, len(QUANTIZE_SOURCE), "bytes")
+for rel, src in PACK_FILES.items():
+    (PACK / rel).parent.mkdir(parents=True, exist_ok=True)
+    (PACK / rel).write_text(src)
+print("wrote", len(PACK_FILES), "pack files:", ", ".join(PACK_FILES))
+QUANTIZE, VALIDATE = PACK / "scripts" / "quantize_jeveration.py", PACK / "scripts" / "validate_jeveration.py"
 
 def run(*args):
-    cmd = [sys.executable, str(QUANTIZE_SCRIPT), *map(str, args)]
+    cmd = [sys.executable, str(QUANTIZE), *map(str, args)]
     print("$", " ".join(cmd))
     subprocess.check_call(cmd)
+
+def validate(path, name):
+    """-> (passed, report) of one checkpoint against the reference; side-by-side PNGs under OUT/grids/<name>"""
+    report = OUT / f"report_{name}.json"
+    cmd = [sys.executable, str(VALIDATE), "--comfy-root", str(COMFY), "--checkpoint", str(path),
+           "--reference-dir", str(REF), "--dtype", VALIDATE_DTYPE, "--out", str(report), "--png-dir", str(OUT / "grids" / name)]
+    print("$", " ".join(cmd))
+    rc = subprocess.call(cmd, cwd=str(COMFY))
+    rep = json.loads(report.read_text()) if report.exists() else {"passed": False, "error": f"validator exit {rc}"}
+    return rc == 0, rep
 '''
 
-FETCH = '''# === Cell 3: fetch the pinned inputs ===
-from huggingface_hub import hf_hub_download, snapshot_download
+SMOKE = '''# === Cell 3: quantized-layer smoke test on the GPU (fails fast before any long step) ===
+smoke = r"""
+import sys, json, importlib.util, torch
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+import comfy.ops, comfy.utils, comfy.quant_ops
+import comfy_kitchen as ck
+spec = importlib.util.spec_from_file_location("q", sys.argv[3]); Q = importlib.util.module_from_spec(spec); spec.loader.exec_module(Q)
+dev = torch.device("cuda:0")
+print("comfy_kitchen backends:", {k: v["available"] and not v["disabled"] for k, v in ck.list_backends().items()})
+w, x = torch.randn(512, 1024, device=dev) * 0.05, torch.randn(8, 1024, device=dev)
+for fn, tol in ((Q.quant_int8, 0.03), (Q.quant_w4a8, 0.2)):
+    sd = {"lin." + k: v.cpu() for k, v in fn(w).items()}          # loaded on the CPU, then moved, as ComfyUI does
+    ops = comfy.ops.mixed_precision_ops(comfy.utils.detect_layer_quantization(sd, "") or {}, torch.bfloat16)
+    m = torch.nn.Module(); m.lin = ops.Linear(1024, 512, bias=False, dtype=torch.bfloat16)
+    m.load_state_dict(sd, strict=False, assign=True)
+    m.to(dev)
+    with torch.inference_mode():
+        out = m.lin(x.bfloat16()).float()
+    rel = ((out - x @ w.t()).norm() / (x @ w.t()).norm()).item()
+    print(fn.__name__, "relative error", round(rel, 4)); assert rel < tol, (fn.__name__, rel)
+print("quantized layers OK")
+"""
+(WORK / "smoke.py").write_text(smoke)
+subprocess.check_call([sys.executable, str(WORK / "smoke.py"), str(COMFY), str(PACK), str(QUANTIZE)], cwd=str(COMFY))
+'''
 
-JEV = IN / "jeveration"; QWEN = IN / "qwen35_4b"; TAT = IN / "tatitok"; CLIP = IN / "clip336"; CODE = IN / "code"
+FETCH = '''# === Cell 4: fetch the pinned inputs and the published reference ===
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+token = os.environ.get("HF_TOKEN")
+if not token:
+    from kaggle_secrets import UserSecretsClient
+    token = UserSecretsClient().get_secret("HF_TOKEN")
+api = HfApi(token=token)
+
+JEV = IN / "jeveration"; QWEN = IN / "qwen35_4b"; TAT = IN / "tatitok"; CLIP = IN / "clip336"
 for f in ("jeveration.pt", "decoder512.pt", "source_decoder512.pt", "config.json", "README.md"):
     hf_hub_download("linlinlinlinsdada/Jeveration", f, revision="48c66dceebe76fbfa588072547d5360f8029ee29", local_dir=JEV)
 snapshot_download("Qwen/Qwen3.5-4B", revision="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a", local_dir=QWEN,
@@ -88,115 +152,161 @@ for f in ("model.safetensors", "config.json"):
     hf_hub_download("turkeyju/tokenizer_tatitok_bl128_vq", f, revision="7650d466a955c754265d20e57513518a4e049f00", local_dir=TAT)
 hf_hub_download("timm/vit_large_patch14_clip_336.openai", "open_clip_model.safetensors",
                 revision="81e38efc4637de5023b10e75a7f9bd1c6fa6b010", local_dir=CLIP)
-if not (CODE / ".git").is_dir():
-    subprocess.check_call(["git", "clone", "-q", "https://github.com/Carol-lyh/Jeveration", str(CODE)])
-subprocess.check_call(["git", "-C", str(CODE), "checkout", "-q", "cf74be36efe522bdf49adc3326fe233190731812"])
-subprocess.check_call(["du", "-sh", str(JEV), str(QWEN), str(TAT), str(CLIP)])
+snapshot_download(HF_REPO_ID, allow_patterns=["reference/*"], local_dir=IN / "published", token=token)
+REF = IN / "published" / "reference"
+assert (REF / "reference.safetensors").exists(), "the reference/ folder is missing from " + HF_REPO_ID
+subprocess.check_call(["du", "-sh", str(JEV), str(QWEN), str(TAT), str(CLIP), str(REF)])
 '''
 
-INSPECT = '''# === Cell 4: inspect the weights ===
-import json
-if RUN_INSPECT:
-    run("inspect", "--jeveration-dir", JEV, "--qwen-dir", QWEN, "--clip-dir", CLIP, "--out-dir", OUT, "--verify-sha")
-    inv = json.loads((OUT / "inventory.json").read_text())
-    print("LoRA params:", inv["jeveration"]["lora_params"], "| decoder trunk shared:", inv["source_decoder_shares_trunk"])
+BASELINE = '''# === Cell 5: bf16 baseline: the pack runtime on the published bf16 file ===
+REPORTS = {}
+if VALIDATE_BF16:
+    bf16 = Path(hf_hub_download(HF_REPO_ID, "jeveration_bf16.safetensors", local_dir=IN / "published", token=token))
+    ok, REPORTS["bf16"] = validate(bf16, "bf16")
+    bf16.unlink()
+    print("bf16 baseline", "PASSED" if ok else "FAILED", json.dumps(REPORTS["bf16"].get("summary"), indent=1))
+    if not ok and STOP_IF_BF16_FAILS:
+        raise SystemExit("the bf16 baseline failed: the runtime does not reproduce the reference, so the quantized "
+                         "variants are not built. Read report_bf16.json and the grids under /tmp/jev/out/grids/bf16.")
 '''
 
-REFERENCE = '''# === Cell 5: fp32 reference (gold outputs with recorded random states) ===
-if RUN_REFERENCE:
-    run("reference", "--jeveration-dir", JEV, "--qwen-dir", QWEN, "--tatitok-dir", TAT, "--clip-dir", CLIP,
-        "--code-dir", CODE, "--devices", DEVICES, "--out-dir", OUT / "reference")
-    from IPython.display import Image as _Img, display
-    for p in sorted((OUT / "reference" / "png").glob("*.png"))[:6]:
-        display(_Img(filename=str(p), width=256))
-'''
+BUILD = '''# === Cell 6: build -> validate -> model card -> upload -> delete, one variant at a time ===
+LAYOUT_ROWS = """| component | `int8_convrot` | `w4a8_convrot` |
+|---|---|---|
+| LM MLP gate/up/down, DeltaNet qkv/z/out_proj | int8 per-channel, ConvRot 256 | W4A8: int4 Lloyd-Max codes, fp8 group-16 scales, ConvRot 256; layers {int8_layers} int8 |
+| LM full-attention q/k/v/o | int8 ConvRot | int8 ConvRot |
+| `embed_tokens` | int8 per-row ConvRot | int8 per-row ConvRot |
+| vision tower, image-head blocks, decoder transformers, CLIP text linears | int8 ConvRot | int8 ConvRot |
+| norms, convs, biases, positional/adaLN tensors, DeltaNet a/b, logit + dense heads | as in bf16 | as in bf16 |"""
 
-BUILD = '''# === Cell 6: build the bf16 checkpoint ===
-if BUILD_BF16:
-    run("build", "--variants", "bf16", "--jeveration-dir", JEV, "--qwen-dir", QWEN, "--tatitok-dir", TAT,
-        "--clip-dir", CLIP, "--out-dir", OUT, "--merge-device", "cuda:0")
-    print((OUT / "jeveration_bf16.json").read_text())
-'''
-
-PUBLISH = '''# === Cell 7: model card, then private upload ===
-import json
-from huggingface_hub import HfApi
-
-CARD = """---
+def card(reports, int8_layers):
+    rows = []
+    for name, r in reports.items():
+        s, g = r.get("summary") or {}, r.get("gates") or {}
+        f = lambda k, d=4: "—" if s.get(k) is None else f"{s[k]:.{d}f}"
+        rows.append(f"| `{name}` | {f('t2i_kl')} | {f('t2i_top1', 3)} | {f('i2i_kl')} | {f('decoder_psnr', 1)} | "
+                    f"{f('seg_miou_gap', 2)} | {f('depth_mae_m')} | {f('normal_deg', 2)} | "
+                    f"{'pass' if r.get('passed') else 'FAIL'} |")
+    dev = next((r for r in reports.values() if r.get("device")), {})
+    device, cdtype = dev.get("device", "?"), dev.get("compute_dtype", "?")
+    layout = LAYOUT_ROWS.replace("{int8_layers}", ", ".join(map(str, int8_layers)))
+    table = chr(10).join(rows)
+    return f"""---
 license: apache-2.0
 base_model: linlinlinlinsdada/Jeveration
 pipeline_tag: text-to-image
-tags: [comfyui, jeveration, text-to-image, image-to-image, depth-estimation, image-segmentation]
+tags: [comfyui, jeveration, text-to-image, image-to-image, depth-estimation, image-segmentation, int8, w4a8]
 ---
 
 # Jeveration for ComfyUI (native checkpoints)
 
 Single-file checkpoints of [Jeveration](https://huggingface.co/linlinlinlinsdada/Jeveration)
 ([paper](https://arxiv.org/abs/2611.24738), [code](https://github.com/Carol-lyh/Jeveration)) for the
-ComfyUI-Jeveration node pack. Jeveration returns a 512 x 512 image, an image-to-image result or dense maps in one pass
-of a frozen Qwen3.5-4B with a rank-256 LoRA.
+ComfyUI-Jeveration node pack: text to image, image to image (soft edges, depth, colorize, anime, Ghibli, watercolor)
+and dense prediction (13-class segmentation, depth, normals), each in one pass of a frozen Qwen3.5-4B with a merged
+rank-256 LoRA.
 
 ## Files
 
 | file | what |
 |---|---|
-| `jeveration_bf16.safetensors` | Qwen3.5-4B (language model + vision tower) with the LoRA merged in fp32, then bf16; image head, dense heads, TA-TiTok 512-px decoders, CLIP ViT-L/14-336 text tower, Qwen tokenizer. Logit-producing heads stay fp32, the codebook fp16. |
-| `reference/` | fp32 gold outputs of the original pipeline (logits, codes, images, dense maps) with the random states recorded, used by the node pack's parity tests |
-| `inventory.json` | every tensor of the released `.pt` files |
+| `jeveration_bf16.safetensors` | the full model in bf16 (LoRA merged in fp32 first); logit heads fp32, codebook fp16 |
+| `jeveration_int8_convrot.safetensors` | int8 ConvRot weights (ComfyUI-native `comfy_quant`) |
+| `jeveration_w4a8_convrot.safetensors` | W4A8 ConvRot hybrid (ComfyUI-native `comfy_quant`) |
+| `reference/` | fp32 gold outputs of the original pipeline with the random states recorded |
+| `report_*.json`, `jeveration_*.json` | validation reports; build records with each weight's relative quantization error |
 
-Schema `comfy-jeveration-v1`: `lm.model.*` / `lm.visual.*` (ComfyUI Qwen3.5 names), `jev.*` (Jeveration heads),
-`decoder.*`, `source_decoder.*`, `clip_text.*`, `tokenizer.qwen_json`; build settings are in the safetensors metadata.
+Put a file in `ComfyUI/models/jeveration/` and load it with **Load Jeveration**.
 
-## Method
+## Quantization layout
 
-- LoRA merged as `W + B @ A` in fp32 (alpha = rank, scale 1), then rounded once. `lm_head` and the MTP layer are dropped.
-- Sources: linlinlinlinsdada/Jeveration @ 48c66dc, Qwen/Qwen3.5-4B @ 851bf6e,
-  turkeyju/tokenizer_tatitok_bl128_vq @ 7650d46, timm/vit_large_patch14_clip_336.openai @ 81e38ef.
-- int8 ConvRot and W4A8 ConvRot variants will follow, with measured code-KL gates against the fp32 reference.
+{layout}
 
-## Licenses
+The LoRA is merged in fp32 before any rounding; quantization reads the fp32 merged weight.
 
-Apache-2.0 for the Jeveration weights and code, Qwen3.5-4B and TA-TiTok. The CLIP text tower is OpenAI's CLIP
-ViT-L/14-336. Please cite the Jeveration paper:
+## Validation (measured on Kaggle, {device}, compute {cdtype})
+
+The pack's ComfyUI runtime on each file vs the fp32 reference, with the reference's random states: 32 text-to-image
+prompts, 12 image-to-image cases, 4 dense scenes. Code KL is KL(fp32 ‖ file) per code position; PSNR is the file's
+decoders on the gold codes vs the gold images; dense columns compare with the fp32 maps (no ground-truth labels).
+
+| file | T2I code KL | T2I top-1 | I2I code KL | decoder PSNR dB | seg mIoU gap (pts) | depth MAE m | normals deg | gates |
+|---|---|---|---|---|---|---|---|---|
+{table}
+
+Gates: code KL ≤ 0.02 / 0.04 / 0.10 (bf16 / int8 / W4A8) and decoder PSNR ≥ 40 dB block a file. On T4 (sm75) W4A8 runs
+with dequantized weights, so its row does not include int8 activations; GPUs from sm80 use the int8-activation kernel.
+
+## Sources and licenses
+
+linlinlinlinsdada/Jeveration @ 48c66dc, Qwen/Qwen3.5-4B @ 851bf6e, turkeyju/tokenizer_tatitok_bl128_vq @ 7650d46,
+timm/vit_large_patch14_clip_336.openai @ 81e38ef. Apache-2.0 for the Jeveration weights and code, Qwen3.5-4B and
+TA-TiTok; the CLIP text tower is OpenAI's CLIP ViT-L/14-336. Please cite the Jeveration paper:
 
 ```bibtex
-@article{liu2026jeveration,
-  title   = {Jeveration: System One Models Now Generate},
-  author  = {Liu, Yuhe and Li, Qi and Zhang, Shihua and Wang, Xinchao},
-  journal = {arXiv preprint arXiv:2611.24738},
-  year    = {2026}
-}
+@article{{liu2026jeveration,
+  title   = {{Jeveration: System One Models Now Generate}},
+  author  = {{Liu, Yuhe and Li, Qi and Zhang, Shihua and Wang, Xinchao}},
+  journal = {{arXiv preprint arXiv:2611.24738}},
+  year    = {{2026}}
+}}
 ```
 """
 
-if UPLOAD_TO_HF:
-    token = os.environ.get("HF_TOKEN")
-    if not token:
-        from kaggle_secrets import UserSecretsClient
-        token = UserSecretsClient().get_secret("HF_TOKEN")
-    api = HfApi(token=token)
-    api.create_repo(HF_REPO_ID, private=HF_PRIVATE, exist_ok=True)
-    (OUT / "README.md").write_text(CARD)
+def upload(path, name, int8_layers):
+    (OUT / "README.md").write_text(card(REPORTS, int8_layers))          # the model card first
     api.upload_file(path_or_fileobj=str(OUT / "README.md"), path_in_repo="README.md", repo_id=HF_REPO_ID)
-    if (OUT / "inventory.json").exists():
-        api.upload_file(path_or_fileobj=str(OUT / "inventory.json"), path_in_repo="inventory.json", repo_id=HF_REPO_ID)
-    if (OUT / "reference" / "reference.safetensors").exists():
-        api.upload_folder(folder_path=str(OUT / "reference"), path_in_repo="reference", repo_id=HF_REPO_ID)
-    ck = OUT / "jeveration_bf16.safetensors"
-    if ck.exists():
-        api.upload_file(path_or_fileobj=str(ck), path_in_repo=ck.name, repo_id=HF_REPO_ID)
-        api.upload_file(path_or_fileobj=str(OUT / "jeveration_bf16.json"), path_in_repo="jeveration_bf16.json",
-                        repo_id=HF_REPO_ID)
-        if DELETE_AFTER_UPLOAD:
-            ck.unlink()
-            print("uploaded and deleted", ck.name)
-    print("done:", f"https://huggingface.co/{HF_REPO_ID}")
+    for extra in (OUT / f"report_{name}.json", OUT / f"jeveration_{name}.json"):
+        if extra.exists():
+            api.upload_file(path_or_fileobj=str(extra), path_in_repo=extra.name, repo_id=HF_REPO_ID)
+    api.upload_file(path_or_fileobj=str(path), path_in_repo=path.name, repo_id=HF_REPO_ID)
+    print("uploaded", path.name)
+
+api.create_repo(HF_REPO_ID, private=HF_PRIVATE, exist_ok=True)
+if "bf16" in REPORTS and UPLOAD_TO_HF:
+    api.upload_file(path_or_fileobj=str(OUT / "report_bf16.json"), path_in_repo="report_bf16.json", repo_id=HF_REPO_ID)
+int8_layers = [0, 1, 30, 31]
+for variant in VARIANTS:
+    layers = list(int8_layers)
+    for attempt in range(2):
+        run("build", "--variants", variant, "--jeveration-dir", JEV, "--qwen-dir", QWEN, "--tatitok-dir", TAT,
+            "--clip-dir", CLIP, "--out-dir", OUT, "--merge-device", "cuda:0", "--w4a8-int8-layers", ",".join(map(str, layers)))
+        path = OUT / f"jeveration_{variant}.safetensors"
+        ok, REPORTS[variant] = validate(path, variant)
+        print(variant, "PASSED" if ok else "FAILED", json.dumps(REPORTS[variant].get("summary"), indent=1))
+        if ok or variant != "w4a8_convrot" or not AUTO_PROMOTE or attempt:
+            break
+        err = json.loads((OUT / f"jeveration_{variant}.json").read_text())["quant_error"]
+        per_layer = {}
+        for name, e in err.items():
+            m = re.match(r"lm\\.model\\.layers\\.(\\d+)\\.(mlp|linear_attn)\\.", name)
+            if m and int(m[1]) not in layers:
+                per_layer[int(m[1])] = per_layer.get(int(m[1]), 0.0) + e
+        worst = sorted(per_layer, key=per_layer.get, reverse=True)[:AUTO_PROMOTE]
+        print("worst W4A8 layers by summed relative weight error:",
+              [(l, round(per_layer[l], 4)) for l in sorted(per_layer, key=per_layer.get, reverse=True)[:12]])
+        layers = sorted(set(layers) | set(worst))
+        print("rebuilding with int8 layers", layers)
+        path.unlink()
+    if UPLOAD_TO_HF and (ok or UPLOAD_FAILED):
+        upload(path, variant, layers)
+    elif not ok:
+        print(f"{variant} failed a blocking gate and was not uploaded; see {OUT / f'report_{variant}.json'}")
+    if DELETE_AFTER_UPLOAD or not ok:
+        path.unlink(missing_ok=True)
+    if variant == "w4a8_convrot":
+        int8_layers = layers
 '''
 
-SUMMARY = '''# === Cell 8: summary ===
+SUMMARY = '''# === Cell 7: summary ===
+print(f"{'file':14} {'T2I KL':>8} {'top-1':>6} {'I2I KL':>8} {'PSNR':>6} {'seg gap':>8} {'depth m':>8} {'normal':>7}  gates")
+for name, r in REPORTS.items():
+    s = r.get("summary") or {}
+    f = lambda k, w, d: f"{s[k]:{w}.{d}f}" if s.get(k) is not None else " " * (w - 1) + "-"
+    print(f"{name:14} {f('t2i_kl', 8, 4)} {f('t2i_top1', 6, 3)} {f('i2i_kl', 8, 4)} {f('decoder_psnr', 6, 1)} "
+          f"{f('seg_miou_gap', 8, 2)} {f('depth_mae_m', 8, 4)} {f('normal_deg', 7, 2)}  {'pass' if r.get('passed') else 'FAIL'}")
 subprocess.call(["du", "-sh", str(OUT)])
-for p in sorted(OUT.rglob("*.json")):
-    print(p.relative_to(OUT))
+print("repo:", f"https://huggingface.co/{HF_REPO_ID}")
 '''
 
 
@@ -206,11 +316,10 @@ def code_cell(src):
 
 
 def main():
-    script = SCRIPT.read_text(encoding="utf-8")
-    embed = EMBED_MARK + json.dumps(script)
+    embed = EMBED_MARK + json.dumps(pack_files())
     cells = [{"cell_type": "markdown", "metadata": {}, "source": INTRO.splitlines(keepends=True)},
-             code_cell(CONFIG), code_cell(INSTALL.replace("{embed}", embed)), code_cell(FETCH), code_cell(INSPECT),
-             code_cell(REFERENCE), code_cell(BUILD), code_cell(PUBLISH), code_cell(SUMMARY)]
+             code_cell(CONFIG), code_cell(INSTALL.replace("{embed}", embed)), code_cell(SMOKE), code_cell(FETCH),
+             code_cell(BASELINE), code_cell(BUILD), code_cell(SUMMARY)]
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                                        "language_info": {"name": "python"},
                                        "kaggle": {"accelerator": "nvidiaTeslaT4", "isInternetEnabled": True}},
@@ -220,14 +329,18 @@ def main():
     print("wrote", NOTEBOOK)
 
 
-def embedded_script(nb_path=NOTEBOOK):
-    """-> the script text embedded in the notebook (for the byte-identity test)"""
+def embedded_files(nb_path=NOTEBOOK):
+    """-> {relative path: source} embedded in the notebook (for the byte-identity test)"""
     nb = json.loads(Path(nb_path).read_text(encoding="utf-8"))
     for cell in nb["cells"]:
         for line in "".join(cell["source"]).splitlines():
             if line.startswith(EMBED_MARK):
                 return json.loads(line[len(EMBED_MARK):])
-    raise ValueError("no embedded script in the notebook")
+    raise ValueError("no embedded pack files in the notebook")
+
+
+def embedded_script(nb_path=NOTEBOOK):
+    return embedded_files(nb_path)["scripts/quantize_jeveration.py"]
 
 
 if __name__ == "__main__":

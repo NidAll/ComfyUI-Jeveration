@@ -7,7 +7,8 @@ Subcommands
     reference  fp32 gold outputs of the upstream pipeline (text-to-image, image-to-image, dense) with the random states
                recorded, layers split across devices -> reference.safetensors + reference.json + PNGs
     build      stream one checkpoint (schema "comfy-jeveration-v1", see AGENTS.md) tensor by tensor; LoRA merged in fp32
-               -> jeveration_<variant>.safetensors. Variants: bf16 (int8_convrot and w4a8_convrot come in a later phase)
+               -> jeveration_<variant>.safetensors. Variants: bf16, int8_convrot, w4a8_convrot (ComfyUI-native
+               `comfy_quant` layers, quantized from the fp32-merged weights)
 
 Inputs (local folders, nothing is downloaded here):
     --jeveration-dir   jeveration.pt, decoder512.pt, source_decoder512.pt, config.json  (linlinlinlinsdada/Jeveration)
@@ -85,8 +86,11 @@ JEV_CONFIG["dense_instructions"] = {
 
 # Non-LM Jeveration parameters kept in fp32 (they produce the code logits or are tiny); everything else bf16.
 FP32_JEV_PREFIXES = ("code_head.", "code_wide.", "z_in.", "z_pos", "mask_emb", "dense_")
-VARIANTS = ("bf16",)
-LATER_VARIANTS = ("int8_convrot", "w4a8_convrot")
+VARIANTS = ("bf16", "int8_convrot", "w4a8_convrot")
+# w4a8_convrot: these language-model layers keep int8 for their MLP and DeltaNet projections (first and last two)
+W4A8_INT8_LAYERS = (0, 1, 30, 31)
+# component groups that can be kept in bf16 with --keep-bf16
+QUANT_GROUPS = ("embed", "lm", "vision", "head", "decoder", "clip_text")
 
 
 def log(msg):
@@ -103,10 +107,12 @@ _ST_DTYPE = {torch.bfloat16: "BF16", torch.float16: "F16", torch.float32: "F32",
 class Entry:
     """one output tensor: its name, dtype and shape up front, and a function that makes it"""
 
-    __slots__ = ("name", "dtype", "shape", "produce")
+    __slots__ = ("name", "dtype", "shape", "produce", "src")
 
-    def __init__(self, name, dtype, shape, produce):
+    def __init__(self, name, dtype, shape, produce, src=None):
+        """src: the tensor at source precision (fp32 for merged LoRA weights), read by the quantized variants"""
         self.name, self.dtype, self.shape, self.produce = name, dtype, tuple(int(s) for s in shape), produce
+        self.src = src or produce
 
     @property
     def nbytes(self):
@@ -151,6 +157,217 @@ def write_safetensors_streaming(path, entries, metadata=None, progress=True):
                 log(f"  {i + 1}/{len(entries)} tensors, {done / 1e9:.2f}/{data_bytes / 1e9:.2f} GB ({rate:.0f} MB/s)")
     os.replace(tmp, path)
     return 8 + len(raw) + data_bytes
+
+
+# =============================================================================================================================
+# ComfyUI-native quantized layers (comfy_quant): int8 per-channel ConvRot and asymmetric W4A8 ConvRot
+# comfy_kitchen when present; otherwise a bit-exact pure-PyTorch codec of the same layouts
+# =============================================================================================================================
+LUT16 = (-0.980602, -0.794529, -0.638165, -0.500986, -0.377321, -0.263187, -0.155210, -0.050720,
+         0.052541, 0.156985, 0.265284, 0.379533, 0.502636, 0.638953, 0.794876, 0.980671)   # comfy_kitchen _FIXED_LUT
+CONVROT = 256
+W4_GROUP = 16
+
+
+def json_u8(payload):
+    raw = json.dumps(payload).encode("utf-8")
+    return torch.tensor(list(raw), dtype=torch.uint8)
+
+
+def hadamard(size, device):
+    h4 = torch.tensor([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=torch.float32, device=device)
+    h = h4
+    while h.shape[0] < size:
+        h = torch.kron(h, h4)
+    assert h.shape[0] == size, f"ConvRot group {size} is not a power of 4"
+    return h / size ** 0.5
+
+
+def rotate(w, group=CONVROT):
+    n, k = w.shape
+    return (w.view(n, k // group, group) @ hadamard(group, w.device).t()).reshape(n, k)
+
+
+def _ck_layouts():
+    try:
+        import comfy_kitchen as ck
+        from comfy_kitchen.tensor import AsymW4A8Int8Layout, TensorWiseINT8Layout
+        return ck, TensorWiseINT8Layout, AsymW4A8Int8Layout
+    except ImportError:
+        return None, None, None
+
+
+def _ck_context(ck, device):
+    import contextlib
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) < (8, 0):
+        return ck.use_backend("eager")
+    return contextlib.nullcontext()
+
+
+def quant_int8(w, codec="auto"):
+    """fp32 [N, K] -> int8 per-output-channel (per-row for an embedding table), ConvRot 256 over K"""
+    ck, int8_layout, _ = _ck_layouts()
+    if ck is not None and codec != "pure":
+        with _ck_context(ck, w.device):
+            q, params = int8_layout.quantize(w, per_channel=True, convrot=True, convrot_groupsize=CONVROT)
+        scale = params.scale
+    else:
+        qs, ss = [], []
+        for r in range(0, w.shape[0], 4096):
+            sub = rotate(w[r:r + 4096])
+            sc = (sub.abs().amax(1, keepdim=True) / 127.0).clamp(min=1e-8)
+            qs.append((sub / sc).round_().clamp_(-127, 127).to(torch.int8))
+            ss.append(sc)
+        q, scale = torch.cat(qs), torch.cat(ss)
+    return {"weight": q.to(torch.int8), "weight_scale": scale.float().reshape(w.shape[0], 1),
+            "comfy_quant": json_u8({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": CONVROT})}
+
+
+def quant_w4a8(w, codec="auto"):
+    """fp32 [N, K] -> packed int4 codes on the Lloyd-Max codebook, fp8 group-16 scales, fp32 channel scales, ConvRot 256"""
+    n, k = w.shape
+    ck, _, w4_layout = _ck_layouts()
+    if ck is not None and codec != "pure":
+        with _ck_context(ck, w.device):
+            q, params = w4_layout.quantize(w, group_size=W4_GROUP, convrot_groupsize=CONVROT, symmetric=True,
+                                           scale_dtype=torch.float8_e4m3fn, codebook=True, bits=4, scale_search=False)
+        s_rel, s_ch, cb = params.scale, params.s_channel, params.codebook
+    else:
+        lut = torch.tensor(LUT16, dtype=torch.float32, device=w.device)
+        qs, rs, cs = [], [], []
+
+        def nearest(x):
+            pos = torch.searchsorted(lut, x.contiguous())
+            lo, hi = (pos - 1).clamp(0, 15), pos.clamp(0, 15)
+            return torch.where((x - lut[hi]).abs() < (x - lut[lo]).abs(), hi, lo)
+        for r in range(0, n, 1024):
+            sub = rotate(w[r:r + 1024])
+            gw = sub.view(sub.shape[0], k // W4_GROUP, W4_GROUP)
+            gs = gw.abs().amax(-1, keepdim=True).clamp(min=1e-8)
+            idx = nearest(gw / gs)
+            for _ in range(2):                                    # 2 ALS refinements of the group scale
+                ql = lut[idx]
+                gs = ((gw * ql).sum(-1, keepdim=True) / (ql * ql).sum(-1, keepdim=True).clamp(min=1e-8)).clamp(min=1e-8)
+                idx = nearest(gw / gs)
+            sch = ((lut[idx] * gs).abs().amax(dim=(1, 2)) / 127.0).clamp(min=1e-8)
+            srel = (gs.squeeze(-1) / sch.unsqueeze(1)).to(torch.float8_e4m3fn)
+            lv = (lut.view(1, 1, -1) * srel.float().unsqueeze(-1)).round_().clamp_(-127, 127)
+            tg = (gw / sch.view(-1, 1, 1)).reshape(-1, W4_GROUP).contiguous()
+            lvf = lv.reshape(-1, 16).contiguous()
+            pos = torch.searchsorted(lvf, tg)
+            lo, hi = (pos - 1).clamp(0, 15), pos.clamp(0, 15)
+            code = torch.where((tg - lvf.gather(1, hi)).abs() < (tg - lvf.gather(1, lo)).abs(), hi, lo).view(-1, k)
+            qs.append(((code[:, 0::2] & 15) | ((code[:, 1::2] & 15) << 4)).to(torch.int8))
+            rs.append(srel)
+            cs.append(sch)
+        q, s_rel, s_ch, cb = torch.cat(qs), torch.cat(rs), torch.cat(cs), lut
+    return {"weight": q.to(torch.int8).reshape(n, k // 2), "weight_s_rel": s_rel.to(torch.float8_e4m3fn).reshape(n, k // W4_GROUP),
+            "weight_s_channel": s_ch.float().reshape(n), "weight_codebook": cb.float().reshape(16),
+            "comfy_quant": json_u8({"format": "asym_w4a8_int8", "group_size": W4_GROUP, "convrot": True,
+                                    "convrot_groupsize": CONVROT})}
+
+
+QUANT_FIELDS = {
+    "int8": lambda n, k: {"weight": (torch.int8, (n, k)), "weight_scale": (torch.float32, (n, 1)),
+                          "comfy_quant": (torch.uint8, None)},
+    "w4a8": lambda n, k: {"weight": (torch.int8, (n, k // 2)), "weight_s_rel": (torch.float8_e4m3fn, (n, k // W4_GROUP)),
+                          "weight_s_channel": (torch.float32, (n,)), "weight_codebook": (torch.float32, (16,)),
+                          "comfy_quant": (torch.uint8, None)},
+}
+_LM_W4A8 = ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
+            "linear_attn.out_proj")
+_LM_LINEARS = _LM_W4A8 + ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj")
+_VISION_LINEARS = ("attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2")
+_HEAD_LINEARS = ("qkv", "proj", "mlp.0", "mlp.2")
+_DECODER_LINEARS = ("attn.in_proj", "attn.out_proj", "mlp.c_fc", "mlp.c_proj")
+_CLIP_LINEARS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.out_proj", "mlp.fc1", "mlp.fc2")
+
+
+def quant_kind(name, variant, keep=(), int8_layers=W4A8_INT8_LAYERS):
+    """-> (group, "int8" | "w4a8") for a weight that the variant quantizes, else None. Norms, convs, biases, positional
+    and adaLN tensors, the small DeltaNet a/b projections and every fp32 head stay at their stored precision."""
+    if variant == "bf16" or not name.endswith(".weight"):
+        return None
+    mod = name[:-len(".weight")]
+    parts = mod.split(".")
+    if mod == "lm.model.embed_tokens":
+        group, kind = "embed", "int8"
+    elif mod.startswith("lm.model.layers.") and mod.split(".", 4)[4] in _LM_LINEARS:
+        group, sub, layer = "lm", mod.split(".", 4)[4], int(parts[3])
+        kind = "w4a8" if variant == "w4a8_convrot" and sub in _LM_W4A8 and layer not in int8_layers else "int8"
+    elif (mod.startswith("lm.visual.blocks.") and mod.split(".", 4)[4] in _VISION_LINEARS) or \
+            mod in ("lm.visual.merger.linear_fc1", "lm.visual.merger.linear_fc2"):
+        group, kind = "vision", "int8"
+    elif mod.startswith("jev.head.blocks.") and mod.split(".", 4)[4] in _HEAD_LINEARS:
+        group, kind = "head", "int8"
+    elif mod.startswith(("decoder.transformer.", "source_decoder.transformer.")) and \
+            mod.split(".", 3)[3] in _DECODER_LINEARS:
+        group, kind = "decoder", "int8"
+    elif mod.startswith("clip_text.text_model.encoder.layers.") and mod.split(".", 5)[5] in _CLIP_LINEARS:
+        group, kind = "clip_text", "int8"
+    else:
+        return None
+    return None if group in keep else (group, kind)
+
+
+def dequant_rotated(fields, kind):
+    """comfy_quant fields -> the weight in the ConvRot (rotated) domain, fp32; ConvRot is orthonormal, so errors measured
+    here equal errors on the original weight"""
+    q = fields["weight"]
+    if kind == "int8":
+        return q.float() * fields["weight_scale"].float()
+    n, k2 = q.shape
+    u = q.view(torch.uint8)
+    code = torch.stack([u & 15, u >> 4], -1).reshape(n, 2 * k2).long()
+    lv = (fields["weight_codebook"].float().view(1, 1, -1) * fields["weight_s_rel"].float().unsqueeze(-1)).round().clamp(-127, 127)
+    vals = lv.gather(2, code.view(n, -1, W4_GROUP))
+    return vals.reshape(n, -1) * fields["weight_s_channel"].float().view(n, 1)
+
+
+class _QuantGroup:
+    """quantizes one weight on first request and hands out its fields; recomputes when asked again (verify). The
+    relative error of the first quantization goes to `errors[name]`."""
+
+    def __init__(self, src, kind, device, codec, name=None, errors=None):
+        self.src, self.kind, self.device, self.codec, self.out = src, kind, device, codec, None
+        self.name, self.errors = name, errors
+
+    def get(self, field):
+        if self.out is None:
+            w = self.src().to(self.device, torch.float32)
+            self.out = (quant_int8 if self.kind == "int8" else quant_w4a8)(w, self.codec)
+            if self.errors is not None and self.name not in self.errors:
+                ref = rotate(w)
+                self.errors[self.name] = ((dequant_rotated(self.out, self.kind) - ref).norm() / ref.norm().clamp(min=1e-12)).item()
+            del w
+        t = self.out.pop(field)
+        if not self.out:
+            self.out = None
+        return t.cpu()
+
+
+def quantize_entries(entries, variant, device, keep=(), codec="auto", int8_layers=W4A8_INT8_LAYERS, errors=None):
+    """replace every weight the variant quantizes by its comfy_quant fields -> (entries, {group/kind: count}); `errors`
+    (a dict) collects each weight's relative quantization error as the file is written"""
+    out, counts = [], {}
+    for e in entries:
+        qk = quant_kind(e.name, variant, keep, int8_layers)
+        if qk is None:
+            out.append(e)
+            continue
+        group, kind = qk
+        assert len(e.shape) == 2 and e.shape[1] % CONVROT == 0, f"{e.name}: {e.shape} cannot take ConvRot {CONVROT}"
+        counts[f"{group}/{kind}"] = counts.get(f"{group}/{kind}", 0) + 1
+        g = _QuantGroup(e.src, kind, device, codec, e.name, errors)
+        base = e.name[:-len("weight")]
+        for field, (dt, shape) in QUANT_FIELDS[kind](*e.shape).items():
+            if shape is None:                                     # comfy_quant: the JSON's length is known up front
+                payload = ({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": CONVROT} if kind == "int8"
+                           else {"format": "asym_w4a8_int8", "group_size": W4_GROUP, "convrot": True,
+                                 "convrot_groupsize": CONVROT})
+                shape = (len(json.dumps(payload).encode("utf-8")),)
+            out.append(Entry(base + field, dt, shape, lambda g=g, f=field: g.get(f)))
+    return out, counts
 
 
 # =============================================================================================================================
@@ -384,7 +601,7 @@ def compute_prompt_ids(qwen_dir):
 def plan_checkpoint(args, variant="bf16"):
     """-> (entries, metadata, stats) for one variant; nothing is materialised until the writer calls produce()"""
     if variant not in VARIANTS:
-        raise SystemExit(f"variant {variant!r} is not built yet (phase 4: {', '.join(LATER_VARIANTS)})")
+        raise SystemExit(f"unknown variant {variant!r}; choose from {', '.join(VARIANTS)}")
     jd = Path(args.jeveration_dir)
     dev = torch.device(args.merge_device)
     tc, vc = qwen_text_config(args.qwen_dir)
@@ -414,17 +631,16 @@ def plan_checkpoint(args, variant="bf16"):
         if mod in lora_bases:
             used.add(mod)
 
-            def produce(k=k, mod=mod):
+            def src(k=k, mod=mod):
                 w = q.get(k).to(dev, torch.float32)
                 a = ema[f"lm.{mod}.lora_A"].to(dev, torch.float32)
                 b = ema[f"lm.{mod}.lora_B"].to(dev, torch.float32)
-                w.addmm_(b, a)                                     # W + (alpha / r) B A, alpha == r
-                return w.to(torch.bfloat16)
+                return w.addmm_(b, a)                              # W + (alpha / r) B A, alpha == r
             stats["merged"] += 1
         else:
-            def produce(k=k):
-                return q.get(k).to(torch.bfloat16)
-        entries.append(Entry(name, torch.bfloat16, shape, produce))
+            def src(k=k):
+                return q.get(k)
+        entries.append(Entry(name, torch.bfloat16, shape, lambda src=src: src().to(torch.bfloat16), src))
     assert used == lora_bases, f"LoRA bases without a Qwen3.5 weight: {sorted(lora_bases - used)[:3]}"
 
     # ---- Jeveration heads, statistics and codebook ------------------------------------------------------------------------
@@ -432,7 +648,7 @@ def plan_checkpoint(args, variant="bf16"):
         if k.startswith("lm."):
             continue
         dt = jev_dtype(k)
-        entries.append(Entry("jev." + k, dt, ema[k].shape, lambda k=k, dt=dt: ema[k].to(dt)))
+        entries.append(Entry("jev." + k, dt, ema[k].shape, lambda k=k, dt=dt: ema[k].to(dt), lambda k=k: ema[k]))
     for k in ("lat_mean", "lat_std"):
         entries.append(Entry("jev." + k, torch.float32, ck[k].shape, lambda k=k: ck[k].float()))
     from safetensors import safe_open
@@ -447,12 +663,12 @@ def plan_checkpoint(args, variant="bf16"):
     shared = trunk_identical(plain, source)
     for k in sorted(plain):
         entries.append(Entry("decoder." + decoder_name(k), torch.bfloat16, plain[k].shape,
-                             lambda k=k: plain[k].to(torch.bfloat16)))
+                             lambda k=k: plain[k].to(torch.bfloat16), lambda k=k: plain[k]))
     for k in sorted(source):
         if shared and not k.startswith("cond_"):
             continue
         entries.append(Entry("source_decoder." + decoder_name(k), torch.bfloat16, source[k].shape,
-                             lambda k=k: source[k].to(torch.bfloat16)))
+                             lambda k=k: source[k].to(torch.bfloat16), lambda k=k: source[k]))
 
     # ---- CLIP ViT-L/14-336 text tower ----------------------------------------------------------------------------------------
     clip = safe_open(str(Path(args.clip_dir) / "open_clip_model.safetensors"), "pt")
@@ -460,10 +676,19 @@ def plan_checkpoint(args, variant="bf16"):
     for hf, k, rows in open_clip_text_to_hf(clip_shapes):
         shape = clip_shapes[k] if rows is None else (rows[1] - rows[0],) + clip_shapes[k][1:]
 
-        def produce(k=k, rows=rows):
+        def src(k=k, rows=rows):
             t = clip.get_tensor(k)
-            return (t if rows is None else t[rows[0]:rows[1]]).to(torch.bfloat16)
-        entries.append(Entry("clip_text." + hf, torch.bfloat16, shape, produce))
+            return t if rows is None else t[rows[0]:rows[1]]
+        entries.append(Entry("clip_text." + hf, torch.bfloat16, shape, lambda src=src: src().to(torch.bfloat16), src))
+
+    # ---- quantized variants: every eligible weight becomes native comfy_quant fields ------------------------------------------
+    keep = tuple(g for g in getattr(args, "keep_bf16", "").split(",") if g)
+    int8_layers = tuple(int(i) for i in getattr(args, "w4a8_int8_layers", ",".join(map(str, W4A8_INT8_LAYERS))).split(",") if i)
+    stats["quant_error"] = {}
+    entries, stats["quantized"] = quantize_entries(entries, variant, dev, keep, getattr(args, "codec", "auto"), int8_layers,
+                                                   stats["quant_error"])
+    quant_layout = {"keep_bf16": list(keep), "w4a8_int8_layers": list(int8_layers), "counts": stats["quantized"],
+                    "convrot_groupsize": CONVROT}
 
     # ---- tokenizer and metadata -------------------------------------------------------------------------------------------------
     tok_bytes = (Path(args.qwen_dir) / "tokenizer.json").read_bytes()
@@ -475,6 +700,7 @@ def plan_checkpoint(args, variant="bf16"):
     metadata = {"format": FORMAT, "variant": variant, "config": json.dumps(config, separators=(",", ":")),
                 "prompt_ids": json.dumps(prompt_ids, separators=(",", ":")),
                 "source_decoder_shares_trunk": "true" if shared else "false",
+                "quant_layout": json.dumps(quant_layout, separators=(",", ":")),
                 "tokenizer_qwen_sha256": hashlib.sha256(tok_bytes).hexdigest(),
                 "license": "Apache-2.0 (Jeveration, Qwen3.5-4B, TA-TiTok); CLIP ViT-L/14-336 by OpenAI"}
     stats.update(n_tensors=len(entries), bytes=sum(e.nbytes for e in entries), shared_trunk=shared)
@@ -519,6 +745,8 @@ def cmd_build(args):
         (out / f"jeveration_{variant}.json").write_text(json.dumps(
             {"file": path.name, "bytes": size, "n_tensors": stats["n_tensors"], "merged": stats["merged"],
              "dropped": stats["dropped"], "source_decoder_shares_trunk": stats["shared_trunk"],
+             "quantized": stats["quantized"], "w4a8_int8_layers": json.loads(metadata["quant_layout"])["w4a8_int8_layers"],
+             "quant_error": dict(sorted(stats["quant_error"].items(), key=lambda kv: -kv[1])),
              "sha256": sha256_file(path) if args.sha256 else None}, indent=1))
 
 
@@ -770,6 +998,10 @@ def main(argv=None):
     p = sub.add_parser("build")
     common(p)
     p.add_argument("--variants", default="bf16", help=f"comma list of {VARIANTS}")
+    p.add_argument("--keep-bf16", default="", help=f"comma list of groups to leave unquantized: {QUANT_GROUPS}")
+    p.add_argument("--w4a8-int8-layers", default=",".join(map(str, W4A8_INT8_LAYERS)),
+                   help="language-model layers whose MLP and DeltaNet projections stay int8 in w4a8_convrot")
+    p.add_argument("--codec", choices=("auto", "pure"), default="auto", help="pure: skip comfy_kitchen (bit-exact codec)")
     p.add_argument("--merge-device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     p.add_argument("--prompt-ids", help="JSON of chat-template ids (default: computed with transformers)")
     p.add_argument("--no-verify", action="store_true")

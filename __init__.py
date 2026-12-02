@@ -1,6 +1,12 @@
-"""ComfyUI-Jeveration: native Jeveration nodes (work in progress; no nodes are registered yet)."""
+"""ComfyUI-Jeveration: native Jeveration nodes (text to image, image to image, dense prediction)."""
+from comfy_api.latest import ComfyExtension
 
-NODE_CLASS_MAPPINGS = {}
-NODE_DISPLAY_NAME_MAPPINGS = {}
 
-__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
+class JeverationExtension(ComfyExtension):
+    async def get_node_list(self):
+        from .jeveration.nodes import NODES
+        return NODES
+
+
+async def comfy_entrypoint():
+    return JeverationExtension()

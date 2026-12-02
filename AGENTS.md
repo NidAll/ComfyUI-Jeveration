@@ -9,8 +9,22 @@ instead of copying them.
 
 ## Status
 
-Phase 1 is done: the conversion script (`inspect`, `reference`, `build --variant bf16`) and the Kaggle notebook exist.
-No nodes are implemented yet, so `__init__.py` registers nothing. The int8_convrot and w4a8_convrot builds are phase 4.
+- Phase 1 (conversion, reference, bf16 build) is done; the bf16 file and the fp32 reference are on HF.
+- Runtime and V3 nodes exist. They pass parity on tiny models (CPU, and the backbone on CUDA) and run end to end on
+  random weights. They have **not** run on the real checkpoint yet: the notebook's bf16 baseline (cell 5) is the first
+  real check.
+- The int8_convrot and w4a8_convrot builds are implemented and tested on CPU. Kaggle has not built them yet.
+
+## Layout
+
+- `jeveration/`: `backbone.py` is the two-pass forward on native Qwen35 layers: a causal prefix (cached K/V and
+  DeltaNet state), then a maskless bidirectional decision step of more than 8 rows (native decode takes ≤8).
+  `heads.py` holds the `jev.*` modules. `decoder.py` holds TA-TiTok, the source decoder and the native CLIP text tower.
+  `loader.py` splits one file into core / vision / codec roots, each with its own CoreModelPatcher.
+  The others are `pipeline.py`, `nodes.py` and `config.py`.
+- `scripts/quantize_jeveration.py` (inspect, reference, build), `scripts/validate_jeveration.py` (the runtime on a
+  checkpoint vs `reference.safetensors` → report + gates), `tools/build_notebook.py` (embeds both scripts and
+  `jeveration/*.py` except `nodes.py`).
 
 ## Checkpoint schema (`comfy-jeveration-v1`, one safetensors file)
 
@@ -25,20 +39,35 @@ No nodes are implemented yet, so `__init__.py` registers nothing. The int8_convr
 - `clip_text.*`: OpenAI CLIP ViT-L/14-336 text tower in HF `CLIPTextModel` names (`text_model.*`). Projection and logit
   scale are dropped. open_clip pads with token id 0, and the decoder reads all 77 positions.
 - `tokenizer.qwen_json`: the Qwen3.5 `tokenizer.json` as a uint8 tensor. `__metadata__` holds `format`, `variant`,
-  `config` (JSON) and `prompt_ids` (JSON: chat-template head/tail/mid ids and pad id, computed with the HF tokenizer).
+  `config` (JSON), `prompt_ids` (JSON: chat-template head/tail/mid ids and pad id) and `quant_layout` (JSON).
 - Precision (bf16 variant): fp32 for `jev.code_head`, `jev.code_wide`, `jev.z_in`, `jev.z_pos`, `jev.mask_emb`,
   `jev.dense_*`, `jev.lat_*`; fp16 for `jev.codebook`; bf16 for everything else.
+- Quantized variants replace a weight by native `comfy_quant` fields, ConvRot group 256:
+  - int8: `weight` int8 [N,K], `weight_scale` f32 [N,1], format `int8_tensorwise`. The embedding is per row.
+  - W4A8: `weight` int8 [N,K/2] (packed codes), `weight_s_rel` f8_e4m3 [N,K/16], `weight_s_channel` f32 [N],
+    `weight_codebook` f32 [16], format `asym_w4a8_int8`.
+  - Which weights get which format: `quant_kind` in the script. W4A8 is applied only to LM MLP and DeltaNet
+    qkv/z/out_proj, except layers 0, 1, 30 and 31 (`--w4a8-int8-layers`), which stay int8. Every other big linear is
+    int8. Norms, convs, biases, positional/adaLN tensors, DeltaNet a/b and the fp32 heads keep their precision.
+    `--keep-bf16 <groups>` skips whole groups.
+  - The build JSON records each quantized weight's relative error.
 
 ## Contracts
 
-- Never change `scripts/quantize_jeveration.py` without regenerating the notebook with `tools/build_notebook.py`; the
-  notebook embeds the script byte-identically and a test enforces it.
-- The notebook reads `HF_TOKEN` from Kaggle Secrets, publishes privately to `NidAll/Jeveration-ComfyUI`, writes the
-  README model card before uploading, and deletes each built file after upload. The owner runs it; agents do not
-  start or poll Kaggle runs.
-- The reference harness is fp32, without autocast, with layers split across the listed devices. Gold random states are
-  recorded so that no RNG has to match.
-- No weights are ever downloaded to the workstation for this pack's checks: tests use tiny synthetic tensors.
+- Runtime memory belongs to ComfyUI: weights move only through `JeverationModel.load_*` (`load_models_gpu` with an
+  estimate). No `.to(device)` of modules, `empty_cache`, `no_grad`/`inference_mode` wrappers in `jeveration/`
+  (a test enforces it).
+- Never change `scripts/*.py` or `jeveration/*.py` without regenerating the notebook with `tools/build_notebook.py`; a
+  test enforces byte identity of every embedded file.
+- The notebook pins ComfyUI to a commit, reads `HF_TOKEN` from Kaggle Secrets, validates the published bf16 file
+  first (it stops if that fails), and uploads a quantized variant only when it passes the blocking gates (code KL,
+  decoder PSNR). Before each upload it writes the model card with the measured table. It deletes each file after
+  upload. The owner runs it; agents do not start or poll Kaggle runs.
+- Gates: code KL ≤ 0.02 / 0.04 / 0.10 (bf16 / int8 / W4A8) and decoder PSNR ≥ 40 dB block; dense gates are advisory.
+  T4 is sm75, so its W4A8 numbers use dequantized weights. The int8-activation W4A8 kernel needs sm80+, so a W4A8 gate
+  with A8 needs an L4 or better.
+- No weights are ever downloaded to the workstation for this pack's checks: tests use tiny synthetic tensors and the
+  real bf16 header (`tests/fixtures/bf16_header.json`).
 
 ## Checks
 
